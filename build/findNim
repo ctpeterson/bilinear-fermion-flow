@@ -1,0 +1,22 @@
+#!/bin/sh
+# Print the path of a Nim compiler with version >= NIM_MIN (default 2.2.0); print nothing if there is none.
+# Search order: $NIM, nim on PATH, compilers installed by build/installNim (build/nim-*), $HOME/bin/nim,
+# $HOME/nim/*/bin/nim, choosenim toolchains.
+min="${NIM_MIN:-2.2.0}"
+here=$(cd "$(dirname "$0")" && pwd)
+
+version() { "$1" --version 2>/dev/null | head -n 1 | sed -n 's/.*Version \([0-9][0-9.]*\).*/\1/p'; }
+newEnough() {
+  v=$(version "$1")
+  [ -n "$v" ] && [ "$(printf '%s\n%s\n' "$min" "$v" | sort -V | head -n 1)" = "$min" ]
+}
+
+for c in "${NIM:-}" "$(command -v nim 2>/dev/null)" $(ls -1d "$here"/nim-*/bin/nim 2>/dev/null | sort -rV) \
+         "$HOME/bin/nim" $(ls -1d "$HOME"/nim/*/bin/nim 2>/dev/null | sort -rV) \
+         $(ls -1d "$HOME"/.choosenim/toolchains/nim-*/bin/nim 2>/dev/null | sort -rV); do
+  if [ -n "$c" ] && [ -x "$c" ] && newEnough "$c"; then
+    echo "$c"
+    exit 0
+  fi
+done
+exit 0

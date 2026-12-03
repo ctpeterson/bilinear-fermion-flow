@@ -45,7 +45,7 @@
 ##     finest spacing that still covers it.
 ## Each source is normalized by its own |eta|^2, so A and B stay per point and colour.
 ##
-## Usage (same flags as alphasflow):
+## Needs only QEX (no Nimble packages). Usage (same flags as alphasflow):
 ##   probeflow --json=probe.json --configuration=N --base-filename=ENS --output-dir=DIR/
 ## reads ENS_N.lat. Without --base-filename it flows a random regression field.
 ##
@@ -63,8 +63,7 @@
 ## extended by Curtis Taylor Peterson.
 
 import qex
-import alphas/alphas
-import std/[json, strutils, sequtils, math, random]
+import std/[json, strutils, sequtils, math, random, parseopt, os]
 
 const
   maxProbeStep = 0.15  # RK3 stability for the probe needs eps*4*nd < 2.51
@@ -100,6 +99,29 @@ proc toMeasurementKind(str: string): MeasurementKind =
   else:
     qexError "unsupported measurement kind: " & str
     Plaquette
+
+#[ input: the same command-line and JSON conventions as alphasflow ]#
+
+proc readCMD(): JsonNode =
+  ## --key=value flags as JSON, with integers and floats parsed.
+  var cmd = initOptParser()
+  result = newJObject()
+  while true:
+    cmd.next()
+    case cmd.kind
+    of cmdShortOption, cmdLongOption, cmdArgument:
+      try: result[cmd.key] = %* parseInt(cmd.val)
+      except ValueError:
+        try: result[cmd.key] = %* parseFloat(cmd.val)
+        except ValueError: result[cmd.key] = %* cmd.val
+    of cmdEnd: break
+
+proc readGauge(u: auto; fn: string) =
+  if not fileExists(fn): qexError fn & " does not exist"
+  if 0 != u.loadGauge(fn): qexError "unable to read " & fn
+
+proc getIntSeq(j: JsonNode): seq[int] = j.getElems.mapIt(it.getInt)
+proc getFloatSeq(j: JsonNode): seq[float] = j.getElems.mapIt(it.getFloat)
 
 #[ gauge measurements: the CPU branch of alphasflow ]#
 
@@ -364,7 +386,7 @@ when isMainModule:
   if not cmd.hasKey("json"):
     qexError "usage: probeflow --json=FILE [--configuration=N] [--base-filename=ENS] [--output-dir=DIR/]"
   let
-    info = readJSON(cmd["json"].getStr())
+    info = parseFile(cmd["json"].getStr())
     cfg = if cmd.hasKey("configuration"): $cmd["configuration"].getInt() else: "0"
     filename = if cmd.hasKey("base-filename"): cmd["base-filename"].getStr() else: ""
     outputDir = if cmd.hasKey("output-dir"): cmd["output-dir"].getStr() else: ""
@@ -386,7 +408,8 @@ when isMainModule:
   if filename.len > 0: u.readGauge(filename & "_" & cfg & ".lat")
   else:
     echo "no --base-filename: flowing a random regression field"
-    alphasrng.random(u)
+    var rg = lo.newRNGField(RngMilc6, 20261202'u64)
+    u.random(rg)
 
   # One set of noise vectors per configuration, shared by all flow kinds.
   type V = typeof(lo.ColorVector())

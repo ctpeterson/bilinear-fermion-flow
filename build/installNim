@@ -1,0 +1,45 @@
+#!/bin/bash
+# Install a Nim compiler into bilinear-fermion-flow/build/nim-<version> (inside the repository, ignored by git).
+#   installNim [version]        default 2.2.12, the version the code is developed and tested with
+# Tries the prebuilt linux_x64 release first; if that binary does not run here (e.g. an older C library), builds
+# the same version from the release source tarball (needs a C compiler; a few minutes).
+set -euo pipefail
+ver="${1:-2.2.12}"
+here=$(cd "$(dirname "$0")" && pwd)
+dest="$here/nim-$ver"
+url="https://nim-lang.org/download"
+
+if [ -x "$dest/bin/nim" ] && "$dest/bin/nim" --version >/dev/null 2>&1; then
+  echo "Nim $ver already installed: $dest/bin/nim"
+  exit 0
+fi
+
+fetch() {  # fetch <url> <file>
+  if command -v curl >/dev/null 2>&1; then curl -fL --retry 3 -o "$2" "$1"
+  else wget -O "$2" "$1"; fi
+}
+
+tmp=$(mktemp -d "$here/.nim-install.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+echo "Installing Nim $ver into $dest"
+if [ "$(uname -s)-$(uname -m)" = "Linux-x86_64" ]; then
+  if fetch "$url/nim-$ver-linux_x64.tar.xz" "$tmp/nim.tar.xz"; then
+    tar -C "$tmp" -xJf "$tmp/nim.tar.xz"
+    if "$tmp/nim-$ver/bin/nim" --version >/dev/null 2>&1; then
+      rm -rf "$dest"
+      mv "$tmp/nim-$ver" "$dest"
+      echo "Installed prebuilt Nim: $("$dest/bin/nim" --version | head -n 1)"
+      exit 0
+    fi
+    echo "The prebuilt binary does not run on this system; building from source."
+    rm -rf "$tmp/nim-$ver"
+  fi
+fi
+
+fetch "$url/nim-$ver.tar.xz" "$tmp/nim-src.tar.xz"
+tar -C "$tmp" -xJf "$tmp/nim-src.tar.xz"
+(cd "$tmp/nim-$ver" && sh build.sh && bin/nim c --skipUserCfg --skipParentCfg --hints:off koch && ./koch boot -d:release)
+rm -rf "$dest"
+mv "$tmp/nim-$ver" "$dest"
+echo "Built Nim from source: $("$dest/bin/nim" --version | head -n 1)"
