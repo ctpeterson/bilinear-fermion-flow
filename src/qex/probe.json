@@ -1,0 +1,25 @@
+{
+  "lattice-geometry": [8, 8, 8, 16],
+  "probe": {
+    "seed": 987654321,
+    "free-probe": false,
+    "groups": [
+      {"source": "sparse", "spacing": 4, "sources": 8, "max-flow-time": 0.5},
+      {"source": "sparse", "spacing": 8, "sources": 8, "max-flow-time": 2.0},
+      {"source": "z4", "sources": 4}
+    ]
+  },
+  "flows": {
+    "wilson": {
+      "step-sizes": [0.02, 0.1],
+      "step-size-transition-flow-times": [5.0, 8.0],
+      "measurements": ["plaquette", "rectangle", "clover", "topology", "polyakov"]
+    },
+    "rect-c0p125": {
+      "rectangle-coefficient": 0.125,
+      "step-sizes": [0.02, 0.1],
+      "step-size-transition-flow-times": [5.0, 8.0],
+      "measurements": ["plaquette", "rectangle", "clover", "topology", "polyakov"]
+    }
+  }
+}
