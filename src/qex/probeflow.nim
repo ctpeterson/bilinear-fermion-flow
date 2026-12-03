@@ -63,7 +63,15 @@
 ##   C(t) = <|Delta chi_t|^2> = -dB/dt
 ## is measured directly (column C of the probe lines; static flows only), and the
 ## exact free values C0 and D0 are printed on the EXACT lines. D = 4 for the free
-## field in infinite volume. The FLOW line is written once, at t = 0.
+## field in infinite volume. The FLOW line is written once, at t = 0, from the
+## configuration as read.
+##
+## A static flow can instead use the nHYP-smeared links that nHYP-smeared fermions
+## see: "smearing": "nhyp" with "nhyp-alpha": [alpha1, alpha2, alpha3] (QEX's
+## gauge/hypsmear, U(N) projection, applied to the links as read, without boundary
+## or staggered phases), e.g.
+##   "static-nhyp": {"smearing": "nhyp", "nhyp-alpha": [0.4, 0.5, 0.5], ...}.
+## Unit links smear to unit links, so the free values D0, dP0 are unchanged.
 ##
 ## Output, per flow in the JSON file:
 ##   DIR/<key>_<N>.log        FLOW lines, identical in format to alphasflow
@@ -74,6 +82,7 @@
 ## extended by Curtis Taylor Peterson.
 
 import qex
+import gauge/hypsmear
 const
   precision {.strdefine.} = "D"            # -d:precision=S: everything in single precision
   gaugePrecision {.strdefine.} = precision  # -d:gaugePrecision=S|D: gauge field, flow and measurements
@@ -235,7 +244,7 @@ proc sci(x: float): string = x.formatFloat(ffScientific, 15)
 proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, indexInGroup: seq[int];
                        tmaxOf: seq[float]; groupInfo: seq[string]; kind: FlowKind; c1: float;
                        meas: seq[MeasurementKind]; stepSizes, maxFlowTimes: seq[float]; withFree: bool;
-                       gaugeLog, probeLog: File) =
+                       nhypAlpha: seq[float]; gaugeLog, probeLog: File) =
   ## Flow the gauge field and the probes together. In each Runge--Kutta stage
   ## the probe uses the links of that stage (Luescher's scheme), before the
   ## links are advanced; the gauge update is alphasflow's.
@@ -258,6 +267,14 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
   var f = u0.newOneOf()
   threads:
     for mu in 0..<nd: u[mu] := u0[mu]
+  var smearedPlaquette = NaN
+  if nhypAlpha.len > 0:
+    if not staticLinks: qexError "nHYP smearing is available for static flows only"
+    let coef = HypCoefs(alpha1: nhypAlpha[0], alpha2: nhypAlpha[1], alpha3: nhypAlpha[2])
+    coef.smear(u0, u)
+    let plq = u.plaq
+    let nl = plq.len div 2
+    smearedPlaquette = plq[0..<nl].sum + plq[nl..^1].sum
 
   let nf = if withFree: ns else: 0
   var chi, dchi = newSeq[V](ns)
@@ -332,7 +349,7 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
 
   template measure() =
     if not staticLinks or t == 0.0:
-      let gline = u.gaugeLine(meas, t)
+      let gline = (if staticLinks: u0 else: u).gaugeLine(meas, t)
       gaugeLog.write gline
       echo gline.replace("FLOW", label).strip
     syncLinks()
@@ -419,7 +436,10 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
         probeLog.write "DPCV " & ts & " " & $g & " " & [dpcv, g2norm*(dpcv - d0)].map(sci).join(" ") & "\n"
       echo "PROBE ", label, " ", ts, " group ", g, " dP ", dp.formatFloat(ffDecimal, 12), " g2P ", g2.formatFloat(ffDecimal, 12)
 
-  if staticLinks:
+  if staticLinks and nhypAlpha.len > 0:
+    probeLog.write "# Noise probe in the nHYP-smeared unflowed links (no gauge flow), alpha = " & $nhypAlpha &
+      ", smeared plaquette " & smearedPlaquette.formatFloat(ffDecimal, 15) & "\n"
+  elif staticLinks:
     probeLog.write "# Noise probe in the unflowed links (no gauge flow)\n"
   else:
     probeLog.write "# Noise probe, flow " & label & ", plaquette coefficient " & $gc.plaq &
@@ -584,6 +604,12 @@ when isMainModule:
                  qexError "flow " & flow.key & " needs \"rectangle-coefficient\""
                flow.val["rectangle-coefficient"].getFloat()
              else: 0.0
+    var nhypAlpha: seq[float]
+    if flow.val.hasKey("smearing"):
+      if flow.val["smearing"].getStr() != "nhyp" or not flow.val.hasKey("nhyp-alpha"):
+        qexError "flow " & flow.key & ": \"smearing\" must be \"nhyp\", with \"nhyp-alpha\": [a1, a2, a3]"
+      nhypAlpha = flow.val["nhyp-alpha"].getFloatSeq()
+      if nhypAlpha.len != 3: qexError "flow " & flow.key & ": \"nhyp-alpha\" needs three values"
     var meas: seq[MeasurementKind]
     for m in flow.val["measurements"].items: meas.add m.getStr().toMeasurementKind()
     if stepSizes.len != maxFlowTimes.len:
@@ -596,7 +622,7 @@ when isMainModule:
       gaugeLog = open("/dev/null", fmWrite)
       probeLog = open("/dev/null", fmWrite)
     runProbeFlow(u, eta, etaNorm, groupOf, indexInGroup, tmaxOf, groupInfo, kind, c1, meas,
-                 stepSizes, maxFlowTimes, withFree, gaugeLog, probeLog)
+                 stepSizes, maxFlowTimes, withFree, nhypAlpha, gaugeLog, probeLog)
     gaugeLog.close()
     probeLog.close()
 
