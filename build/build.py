@@ -19,7 +19,10 @@ QEX is reconfigured only when the configure options change. No Nimble packages a
 
 Environment: NIM=/path/to/nim; QEX_DIR=<existing QEX checkout>, QEX_URL, QEX_REF; QMPDIR and QIODIR
 (existing installations, both or neither); MPICXX=mpicxx; CPU_ARCH=native (the -march target, e.g.
-cascadelake when the build machine is not the compute nodes); JOBS=<number of CPUs>.
+cascadelake when the build machine is not the compute nodes); PREC=D (default double precision,
+PREC=S for single); JOBS=<number of CPUs>. The number of colours is a Nim option: -- -d:nc=2.
+Mixed precision is a Nim option too: -- -d:gaugePrecision=S (gauge flow and its measurements in
+single, probe in double) or -- -d:probePrecision=S.
 Extra Nim options after "--" are passed to every target, e.g.  ./build.py -- -d:defPrec=S
 """
 
@@ -116,7 +119,10 @@ def qmp_qio(qex, fetch):
 
 def configure_options(qmp, qio, mpicxx):
     jobs = os.environ.get("JOBS", str(os.cpu_count() or 2))
-    nimargs = [f"--parallelBuild:{jobs}", "-d:defPrec=D"]
+    prec = os.environ.get("PREC", "D")
+    if prec not in ("D", "S"):
+        sys.exit("PREC must be D (double) or S (single)")
+    nimargs = [f"--parallelBuild:{jobs}", f"-d:defPrec={prec}", f"-d:precision={prec}"]
     return ["ccDef:cpp", f"cpp:{mpicxx}", f"ldpp:{mpicxx}", "cppflagsAlways:-g",
             f"ldppflags:-g -ldl -Wl,-rpath,{qio}/lib", "simd:auto",
             f"cppflagsSpeed:-O3 -march={os.environ.get('CPU_ARCH', 'native')}",

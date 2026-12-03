@@ -54,6 +54,17 @@
 ##   "rect-c0p125": {"rectangle-coefficient": 0.125, ...}.
 ## Several rectangle flows can be run in one call under different keys.
 ##
+## A key starting with "static" runs the probe in the unflowed links (no gauge flow):
+## the gauge analogue of the CDT probe on the raw triangulation. Then
+##   A(t) = (1/N) sum_k exp(-2 t lambda_k)  over the eigenvalues lambda_k of -Delta[U],
+##   d_P = 4 t <lambda>_t picks up 4 m^2 t from the probe's additive mass, and
+##   D(t) = d_P - t d d_P/dt = 8 t^2 (<lambda^2>_t - <lambda>_t^2) = 8 t^2 (C/A - 4 B^2/A^2)
+## does not: a constant shift of the spectrum leaves its variance unchanged. Here
+##   C(t) = <|Delta chi_t|^2> = -dB/dt
+## is measured directly (column C of the probe lines; static flows only), and the
+## exact free values C0 and D0 are printed on the EXACT lines. D = 4 for the free
+## field in infinite volume. The FLOW line is written once, at t = 0.
+##
 ## Output, per flow in the JSON file:
 ##   DIR/<key>_<N>.log        FLOW lines, identical in format to alphasflow
 ##   DIR/probe-<key>_<N>.log  probe lines (columns listed in its header)
@@ -63,6 +74,17 @@
 ## extended by Curtis Taylor Peterson.
 
 import qex
+const
+  precision {.strdefine.} = "D"            # -d:precision=S: everything in single precision
+  gaugePrecision {.strdefine.} = precision  # -d:gaugePrecision=S|D: gauge field, flow and measurements
+  probePrecision {.strdefine.} = precision  # -d:probePrecision=S|D: probe vectors and their links
+when precision notin ["D", "S"] or gaugePrecision notin ["D", "S"] or probePrecision notin ["D", "S"]:
+  {.error: "precisions must be D or S".}
+
+template newGaugeP(lo: Layout; prec: static string): untyped =
+  when prec == "S": lo.newGaugeS() else: lo.newGauge()
+template newVectorP(lo: Layout; prec: static string): untyped =
+  when prec == "S": lo.ColorVectorS() else: lo.ColorVectorD()
 import std/[json, strutils, sequtils, math, random, parseopt, os]
 
 const
@@ -72,7 +94,8 @@ type
   FlowKind = enum
     WilsonFlow,
     SymanzikFlow,
-    RectangleFlow
+    RectangleFlow,
+    StaticLinks
   MeasurementKind = enum
     Plaquette,
     Clover,
@@ -85,8 +108,9 @@ proc toFlowKind(str: string): FlowKind =
   if key.startsWith("wilson"): WilsonFlow
   elif key.startsWith("symanzik"): SymanzikFlow
   elif key.startsWith("rect"): RectangleFlow
+  elif key.startsWith("static"): StaticLinks
   else:
-    qexError "unsupported flow kind: " & str & " (use wilson, symanzik or rect...)"
+    qexError "unsupported flow kind: " & str & " (use wilson, symanzik, rect... or static...)"
     WilsonFlow
 
 proc toMeasurementKind(str: string): MeasurementKind =
@@ -163,12 +187,15 @@ proc gaugeLine[U](u: seq[U]; meas: seq[MeasurementKind]; t: float): string =
 
 #[ exact free probe on the finite lattice ]#
 
-proc freeProbe(geom: seq[int]; t: float): tuple[a: float, b: seq[float]] =
+proc freeProbe(geom: seq[int]; t: float): tuple[a: float, b: seq[float], c: float] =
   ## A0 = prod_mu a_mu with a_mu = (1/L_mu) sum_n exp(-2 t phat_n^2), and
   ## B0_mu = (1/2) c_mu prod_{nu != mu} a_nu with c_mu = (1/L_mu) sum_n phat_n^2 exp(-2 t phat_n^2),
   ## where phat_n^2 = 4 sin^2(pi n/L_mu). Continuous flow time, per point and colour.
+  ## C0 = (1/V) sum_p lambda_p^2 exp(-2 t lambda_p), lambda_p = sum_mu phat_mu^2 (the free value of
+  ## <|Delta chi|^2>): sum_mu e_mu prod_{nu != mu} a_nu + sum_{mu != nu} c_mu c_nu prod_{rho != mu,nu} a_rho,
+  ## with e_mu = (1/L_mu) sum_n phat_n^4 exp(-2 t phat_n^2).
   let nd = geom.len
-  var a, c = newSeq[float](nd)
+  var a, c, e = newSeq[float](nd)
   for mu in 0..<nd:
     let L = geom[mu]
     for n in 0..<L:
@@ -177,8 +204,10 @@ proc freeProbe(geom: seq[int]; t: float): tuple[a: float, b: seq[float]] =
       let w = exp(-2.0*t*p2)
       a[mu] += w
       c[mu] += p2*w
+      e[mu] += p2*p2*w
     a[mu] /= L.float
     c[mu] /= L.float
+    e[mu] /= L.float
   result.a = 1.0
   for mu in 0..<nd: result.a *= a[mu]
   result.b = newSeq[float](nd)
@@ -187,6 +216,17 @@ proc freeProbe(geom: seq[int]; t: float): tuple[a: float, b: seq[float]] =
     for nu in 0..<nd:
       if nu != mu: r *= a[nu]
     result.b[mu] = r
+  for mu in 0..<nd:
+    var r = e[mu]
+    for nu in 0..<nd:
+      if nu != mu: r *= a[nu]
+    result.c += r
+    for nu in 0..<nd:
+      if nu == mu: continue
+      var q = c[mu]*c[nu]
+      for rho in 0..<nd:
+        if rho != mu and rho != nu: q *= a[rho]
+      result.c += q
 
 proc sci(x: float): string = x.formatFloat(ffScientific, 15)
 
@@ -207,14 +247,15 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
   let cf = (nc*nc - 1.0)/(2.0*nc)
   let g2norm = 8.0*PI*PI/(3.0*cf)
   let gc = case kind
-    of WilsonFlow: GaugeActionCoeffs(plaq: 1.0)
+    of WilsonFlow, StaticLinks: GaugeActionCoeffs(plaq: 1.0)
     of SymanzikFlow: Symanzik(1.0)
     of RectangleFlow: gaugeActRect(1.0, c1)
   let label = if kind == RectangleFlow: $kind & "(c1=" & $c1 & ")" else: $kind
+  let staticLinks = kind == StaticLinks
 
   var u = u0.newOneOf()
-  var p = lo.newGauge()
-  var f = lo.newGauge()
+  var p = u0.newOneOf()
+  var f = u0.newOneOf()
   threads:
     for mu in 0..<nd: u[mu] := u0[mu]
 
@@ -222,16 +263,25 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
   var chi, dchi = newSeq[V](ns)
   var chif, dchif = newSeq[V](nf)
   for k in 0..<ns:
-    chi[k] = lo.ColorVector()
-    dchi[k] = lo.ColorVector()
+    chi[k] = eta[k].newOneOf()
+    dchi[k] = eta[k].newOneOf()
     threads: chi[k] := eta[k]
   for k in 0..<nf:
-    chif[k] = lo.ColorVector()
-    dchif[k] = lo.ColorVector()
+    chif[k] = eta[k].newOneOf()
+    dchif[k] = eta[k].newOneOf()
     threads: chif[k] := eta[k]
-  var lapv = lo.ColorVector()
-  var pf = u.newTransporters(chi[0], 1)
-  var pb = u.newTransporters(chi[0], -1)
+  var lapv = eta[0].newOneOf()
+  # The probe moves in its own copy of the links when its precision differs from the gauge field's.
+  when gaugePrecision == probePrecision:
+    template ul: untyped = u
+    template syncLinks() = discard
+  else:
+    var ul = newGaugeP(lo, probePrecision)
+    template syncLinks() =
+      threads:
+        for mu in 0..<nd: ul[mu] := u[mu]
+  var pf = ul.newTransporters(chi[0], 1)
+  var pb = ul.newTransporters(chi[0], -1)
   var hf = newShifters(chi[0], 1)
   var hb = newShifters(chi[0], -1)
   var t = 0.0
@@ -255,8 +305,9 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
   template probeStage(c, a, eps: float) =
     ## d = c*eps*Delta chi + a*d, chi += d, for the probe in the current links
     ## and for the free probe; a = 0 starts a step.
-    pf.setLinks(u)
-    pb.setLinks(u)
+    syncLinks()
+    pf.setLinks(ul)
+    pb.setLinks(ul)
     let ce = c*eps
     for k in 0..<ns:
       if t + eps > tmaxOf[k] + 1e-9: continue
@@ -280,13 +331,16 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
         chif[k] += dchif[k]
 
   template measure() =
-    let gline = u.gaugeLine(meas, t)
-    gaugeLog.write gline
-    echo gline.replace("FLOW", label).strip
-    pf.setLinks(u)
+    if not staticLinks or t == 0.0:
+      let gline = u.gaugeLine(meas, t)
+      gaugeLog.write gline
+      echo gline.replace("FLOW", label).strip
+    syncLinks()
+    pf.setLinks(ul)
+    pb.setLinks(ul)
     let ts = t.formatFloat(ffDecimal, 3)
     let ng = groupInfo.len
-    var asum, afsum, bsum, bfsum = newSeq[float](ng)
+    var asum, afsum, bsum, bfsum, csum = newSeq[float](ng)
     var count = newSeq[int](ng)
     template kinetic(x: untyped; sf: untyped; norm: float): tuple[a, bs, bt: float] =
       ## A and the spatial/temporal parts of B for one probe, per point and colour:
@@ -304,6 +358,17 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
         if mu < nd-1: bs += (n - r[mu])/norm
         else: bt += (n - r[mu])/norm
       (n/norm, bs, bt)
+    template secondMoment(x: untyped; sf, sb: untyped; norm: float): float =
+      ## C = <|Delta chi|^2> per point and colour.
+      var n: float
+      threads:
+        lapv := (-2.0*nd.float)*x
+        for mu in 0..<nd:
+          lapv += sf[mu]^*x
+          lapv += sb[mu]^*x
+        let c0 = lapv.norm2
+        threadMaster: n = c0
+      n/norm
     for k in 0..<ns:
       if t > tmaxOf[k] + 1e-9: continue
       let g = groupOf[k]
@@ -312,20 +377,29 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
       bsum[g] += bs + bt
       inc count[g]
       var values = @[a, bs, bt]
+      if staticLinks:
+        let c = secondMoment(chi[k], pf, pb, etaNorm[k])
+        csum[g] += c
+        values.add c
       if withFree:
         let (af, bfs, bft) = kinetic(chif[k], hf, etaNorm[k])
         afsum[g] += af
         bfsum[g] += bfs + bft
         values.add @[af, bfs, bft]
+        if staticLinks: values.add secondMoment(chif[k], hf, hb, etaNorm[k])
       probeLog.write "PROBE " & ts & " " & $g & " " & $indexInGroup[k] & " " & values.map(sci).join(" ") & "\n"
-    let (a0, b0mu) = freeProbe(geom, t)
+    let (a0, b0mu, c0) = freeProbe(geom, t)
     var b0s, b0t = 0.0
     for mu in 0..<nd:
       if mu < nd-1: b0s += b0mu[mu]
       else: b0t += b0mu[mu]
     let b0 = b0s + b0t
     let d0 = 8.0*t*b0/a0
-    probeLog.write "EXACT " & ts & " " & [a0, b0s, b0t, d0].map(sci).join(" ") & "\n"
+    let s0 = 8.0*t*t*(c0/a0 - 4.0*b0*b0/(a0*a0))
+    if staticLinks:
+      probeLog.write "EXACT " & ts & " " & [a0, b0s, b0t, d0, c0, s0].map(sci).join(" ") & "\n"
+    else:
+      probeLog.write "EXACT " & ts & " " & [a0, b0s, b0t, d0].map(sci).join(" ") & "\n"
     for g in 0..<ng:
       if count[g] == 0: continue
       let am = asum[g]/count[g].float
@@ -333,6 +407,11 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
       let dp = 8.0*t*bm/am
       let g2 = g2norm*(dp - d0)
       probeLog.write "DP " & ts & " " & $g & " " & [dp, g2].map(sci).join(" ") & "\n"
+      if staticLinks:
+        let cm = csum[g]/count[g].float
+        let spread = 8.0*t*t*(cm/am - 4.0*bm*bm/(am*am))
+        probeLog.write "SPREAD " & ts & " " & $g & " " & [spread, s0].map(sci).join(" ") & "\n"
+        echo "SPREAD ", label, " ", ts, " group ", g, " D ", spread.formatFloat(ffDecimal, 12), " D0 ", s0.formatFloat(ffDecimal, 12)
       if withFree:
         let afm = afsum[g]/count[g].float
         let bfm = bfsum[g]/count[g].float
@@ -340,22 +419,34 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
         probeLog.write "DPCV " & ts & " " & $g & " " & [dpcv, g2norm*(dpcv - d0)].map(sci).join(" ") & "\n"
       echo "PROBE ", label, " ", ts, " group ", g, " dP ", dp.formatFloat(ffDecimal, 12), " g2P ", g2.formatFloat(ffDecimal, 12)
 
-  probeLog.write "# Noise probe, flow " & label & ", plaquette coefficient " & $gc.plaq &
-    ", rectangle coefficient " & $gc.rect & "\n"
+  if staticLinks:
+    probeLog.write "# Noise probe in the unflowed links (no gauge flow)\n"
+  else:
+    probeLog.write "# Noise probe, flow " & label & ", plaquette coefficient " & $gc.plaq &
+      ", rectangle coefficient " & $gc.rect & "\n"
   for g, info in groupInfo:
     probeLog.write "# group " & $g & ": " & info & "\n"
   probeLog.write "# Per point and colour; flow time t in lattice units; Nc = " & $nc.int & ", C_F = " & $cf & "\n"
+  probeLog.write "# precision: gauge " & gaugePrecision & ", probe " & probePrecision & "\n"
+  let cCol = if staticLinks: " C" else: ""
+  let cfCol = if staticLinks: " C_free" else: ""
   if withFree:
-    probeLog.write "# PROBE t group source A B_spatial B_temporal A_free B_free_spatial B_free_temporal\n"
+    probeLog.write "# PROBE t group source A B_spatial B_temporal" & cCol & " A_free B_free_spatial B_free_temporal" & cfCol & "\n"
   else:
-    probeLog.write "# PROBE t group source A B_spatial B_temporal\n"
+    probeLog.write "# PROBE t group source A B_spatial B_temporal" & cCol & "\n"
   probeLog.write "#   A = <|chi_t|^2>, B = (1/2) sum_mu <|V_mu chi_t(x+mu) - chi_t(x)|^2>; B_spatial sums mu < nd-1\n"
   if withFree:
     probeLog.write "#   A_free, B_free: the same noise evolved with unit links\n"
-  probeLog.write "# EXACT t A0 B0_spatial B0_temporal dP0   (exact free values on this lattice, continuous flow time; dP0 = 8 t B0/A0)\n"
+  if staticLinks:
+    probeLog.write "#   C = <|Delta chi_t|^2> = -dB/dt\n"
+    probeLog.write "# EXACT t A0 B0_spatial B0_temporal dP0 C0 D0   (exact free values on this lattice, continuous flow time; dP0 = 8 t B0/A0, D0 = 8 t^2 (C0/A0 - 4 B0^2/A0^2))\n"
+  else:
+    probeLog.write "# EXACT t A0 B0_spatial B0_temporal dP0   (exact free values on this lattice, continuous flow time; dP0 = 8 t B0/A0)\n"
   probeLog.write "# DP t group dP g2P   (source averages over the group: dP = 8 t B/A, g2P = 8 pi^2/(3 C_F) (dP - dP0))\n"
   if withFree:
     probeLog.write "# DPCV t group dPcv g2Pcv   (dPcv = 8 t (B - B_free + B0)/(A - A_free + A0), g2Pcv = 8 pi^2/(3 C_F) (dPcv - dP0))\n"
+  if staticLinks:
+    probeLog.write "# SPREAD t group D D0   (source averages over the group: D = 8 t^2 (C/A - 4 B^2/A^2))\n"
   probeLog.write "# For ensemble results form 8 t <B>/<A> from the PROBE columns and subtract dP0.\n"
 
   measure()
@@ -366,6 +457,14 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
     let epsnc = eps*nc  # compensate QEX's 1/Nc force normalization, as in alphasflow
     let steps = round((maxFlowTimes[i] - t)/eps).int
     for s in 0..<steps:
+      if staticLinks:
+        # the same low-storage RK3 stages with the links held fixed
+        probeStage(1.0/4.0, 0.0, eps)
+        probeStage(8.0/9.0, -17.0/9.0, eps)
+        probeStage(3.0/4.0, -1.0, eps)
+        t += eps
+        measure()
+        continue
       # arXiv:1006.4518, with the matter-field stages of JHEP 04 (2013) 123
       gaugeGradient()
       probeStage(1.0/4.0, 0.0, eps)
@@ -404,7 +503,8 @@ when isMainModule:
   echo "command line info: ", $cmd
   echo "probe flow info: ", $info
 
-  var u = lo.newGauge()
+  var u = newGaugeP(lo, gaugePrecision)
+  echo "precision: gauge ", gaugePrecision, ", probe ", probePrecision
   if filename.len > 0: u.readGauge(filename & "_" & cfg & ".lat")
   else:
     echo "no --base-filename: flowing a random regression field"
@@ -412,7 +512,7 @@ when isMainModule:
     u.random(rg)
 
   # One set of noise vectors per configuration, shared by all flow kinds.
-  type V = typeof(lo.ColorVector())
+  type V = typeof(newVectorP(lo, probePrecision))
   let nd = lo.nDim
   let nc = u[0][0].nrows
   var r = lo.newRNGField(RngMilc6, uint64(seed + 1000*parseInt(cfg)))
@@ -442,7 +542,7 @@ when isMainModule:
     groupInfo.add info
     for j in 0..<sources:
       let k = eta.len
-      var e = lo.ColorVector()
+      var e = newVectorP(lo, probePrecision)
       threads: e.z4(r)
       let keep = if dilute: j mod nc else: -1
       if sourceKind == "sparse" or dilute:
