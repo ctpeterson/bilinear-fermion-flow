@@ -47,13 +47,21 @@ def say(text):
 
 def run(command, cwd=None, env=None):
     say("$ " + " ".join(shlex.quote(str(a)) for a in command))
-    subprocess.run([str(a) for a in command], cwd=cwd, env={**os.environ, **(env or {})}, check=True)
+    subprocess.run([str(a) for a in command], cwd=None if cwd is None else str(cwd),
+                   env={**os.environ, **(env or {})}, check=True)
+
+
+def output(command):
+    """Return code and combined text output of a command (Python 3.6 has no capture_output)."""
+    out = subprocess.run([str(a) for a in command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         universal_newlines=True)
+    return out.returncode, out.stdout
 
 
 def find_nim():
     """Nim from $NIM or build/findNim; install Nim 2.2.12 into build/ if there is none."""
     def found():
-        return subprocess.run([str(HERE / "findNim")], capture_output=True, text=True).stdout.strip()
+        return output([HERE / "findNim"])[1].strip()
     nim = os.environ.get("NIM") or found()
     if not nim:
         say(f"No Nim >= 2.2 found; installing Nim 2.2.12 into {HERE}")
@@ -65,8 +73,8 @@ def find_nim():
 
 
 def version(command):
-    out = subprocess.run(command, capture_output=True, text=True)
-    return (out.stdout or out.stderr).splitlines()[0] if (out.stdout or out.stderr) else "unknown"
+    text = output(command)[1]
+    return text.splitlines()[0] if text else "unknown"
 
 
 def tool(name, variable):
@@ -140,9 +148,11 @@ def build(targets, extra, nim, bin_dir):
         say(f"building {t} -> {bin_dir / t}")
         run(["make", t], cwd=QEX_BUILD, env=make_env)
         shutil.copy2(QEX_BUILD / "bin" / t, bin_dir / t)
-    commit = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
-    dirty = subprocess.run(["git", "-C", ROOT, "diff", "--quiet"]).returncode != 0
-    qexcommit = subprocess.run(["git", "-C", qex, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    code, commit = output(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"])
+    commit = commit.strip() if code == 0 else ""
+    dirty = output(["git", "-C", ROOT, "diff", "--quiet"])[0] != 0
+    code, qexcommit = output(["git", "-C", qex, "rev-parse", "--short", "HEAD"])
+    qexcommit = qexcommit.strip() if code == 0 else ""
     lines = [f"built {time.strftime('%F %T')} on {socket.gethostname()}",
              f"compiler {version([nim, '--version'])}",
              f"commit {commit or 'unknown'}{' (with local changes)' if dirty else ''}",
