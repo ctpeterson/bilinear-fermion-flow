@@ -47,7 +47,8 @@
 ##
 ## Needs only QEX (no Nimble packages). Usage (same flags as alphasflow):
 ##   probeflow --json=probe.json --configuration=N --base-filename=ENS --output-dir=DIR/
-## reads ENS_N.lat. Without --base-filename it flows a random regression field.
+## reads ENS_N.lat. Without --base-filename it flows a random regression field, or unit links
+## with --unit-links=1 (free-field check against the EXACT lines).
 ##
 ## Flows (keys of the JSON "flows" object): "wilson"; "symanzik" (c1 = -1/12); or any
 ## key starting with "rect", which needs "rectangle-coefficient": c1, e.g.
@@ -72,6 +73,29 @@
 ## or staggered phases), e.g.
 ##   "static-nhyp": {"smearing": "nhyp", "nhyp-alpha": [0.4, 0.5, 0.5], ...}.
 ## Unit links smear to unit links, so the free values D0, dP0 are unchanged.
+##
+## A key starting with "dirac" runs the static Dirac probe: a colour vector that starts
+## as Z4 noise and is evolved, in the unflowed links (no gauge flow), by d psi/dt = P psi with
+## the massless staggered hops
+##
+##   D_mu psi(x) = (1/2) eta_mu(x) [ U_mu(x) psi(x+mu) - U_mu(x-mu)^dag psi(x-mu) ],  D = sum_mu D_mu,
+##
+## and "operator" (required) choosing P:
+##   "dslash-squared":  P = D^2 = sum_mu D_mu^2 + sum_{mu<nu} {D_mu, D_nu}  (QEX stagD applied twice);
+##   "sum-dmu-squared": P = sum_mu D_mu^2  (D_mu^2 = two-link covariant Laplacian / 4, eta_mu drops out).
+## The links get QEX's staggered phases (stagPhase) and the fermion boundary conditions "bc" (four
+## characters p|a in the order x y z t, as in the HMC input, e.g. "pppa"), applied after
+## the optional nHYP smearing, as in the HMC (hmc/hmcAction, StaggeredSmearing = "HYP"):
+##   "dirac-nhyp": {"operator": "dslash-squared", "smearing": "nhyp", "nhyp-alpha": [0.4, 0.5, 0.5],
+##                  "bc": "pppa", ...}.
+## The columns are those of the static scalar probe, with
+##   A(t) = <|psi_t|^2>,  B(t) = -(1/2) Re<psi_t, P psi_t> = -(1/4) dA/dt,  C(t) = <|P psi_t|^2> = -dB/dt,
+## and B = sum_mu B_mu split into spatial (mu < nd-1) and temporal parts, with
+## B_mu = (1/2) Re<D psi, D_mu psi> for "dslash-squared" and (1/2) |D_mu psi|^2 for "sum-dmu-squared";
+## d_psi = 8 t B/A and D = 8 t^2 (C/A - 4 B^2/A^2) as above. The DP lines carry d_psi and
+## 4/d_psi - 1. Free values (EXACT lines; the two operators agree for unit links): -P has
+## eigenvalues sum_mu sin^2 p_mu with p_mu = (2 pi n + pi [antiperiodic])/L_mu, n = 0..L_mu-1.
+## Staggered phases need even extents. "free-probe" is not available for Dirac flows.
 ##
 ## Output, per flow in the JSON file:
 ##   DIR/<key>_<N>.log        FLOW lines, identical in format to alphasflow
@@ -104,7 +128,11 @@ type
     WilsonFlow,
     SymanzikFlow,
     RectangleFlow,
-    StaticLinks
+    StaticLinks,
+    DiracLinks
+  DiracOperator = enum
+    DslashSquared,   # D^2 = (sum_mu D_mu)^2 = sum_mu D_mu^2 + sum_{mu<nu} {D_mu, D_nu}
+    SumDmuSquared    # sum_mu D_mu^2 only (two-link covariant Laplacian / 4)
   MeasurementKind = enum
     Plaquette,
     Clover,
@@ -118,8 +146,9 @@ proc toFlowKind(str: string): FlowKind =
   elif key.startsWith("symanzik"): SymanzikFlow
   elif key.startsWith("rect"): RectangleFlow
   elif key.startsWith("static"): StaticLinks
+  elif key.startsWith("dirac"): DiracLinks
   else:
-    qexError "unsupported flow kind: " & str & " (use wilson, symanzik, rect... or static...)"
+    qexError "unsupported flow kind: " & str & " (use wilson, symanzik, rect..., static... or dirac...)"
     WilsonFlow
 
 proc toMeasurementKind(str: string): MeasurementKind =
@@ -196,20 +225,28 @@ proc gaugeLine[U](u: seq[U]; meas: seq[MeasurementKind]; t: float): string =
 
 #[ exact free probe on the finite lattice ]#
 
-proc freeProbe(geom: seq[int]; t: float): tuple[a: float, b: seq[float], c: float] =
-  ## A0 = prod_mu a_mu with a_mu = (1/L_mu) sum_n exp(-2 t phat_n^2), and
-  ## B0_mu = (1/2) c_mu prod_{nu != mu} a_nu with c_mu = (1/L_mu) sum_n phat_n^2 exp(-2 t phat_n^2),
-  ## where phat_n^2 = 4 sin^2(pi n/L_mu). Continuous flow time, per point and colour.
-  ## C0 = (1/V) sum_p lambda_p^2 exp(-2 t lambda_p), lambda_p = sum_mu phat_mu^2 (the free value of
-  ## <|Delta chi|^2>): sum_mu e_mu prod_{nu != mu} a_nu + sum_{mu != nu} c_mu c_nu prod_{rho != mu,nu} a_rho,
-  ## with e_mu = (1/L_mu) sum_n phat_n^4 exp(-2 t phat_n^2).
+proc freeProbe(geom: seq[int]; t: float; dirac = false; periodic: seq[bool] = @[]):
+               tuple[a: float, b: seq[float], c: float] =
+  ## A0 = prod_mu a_mu with a_mu = (1/L_mu) sum_n exp(-2 t lambda_n), and
+  ## B0_mu = (1/2) c_mu prod_{nu != mu} a_nu with c_mu = (1/L_mu) sum_n lambda_n exp(-2 t lambda_n).
+  ## Scalar probe (periodic links): lambda_n = phat_n^2 = 4 sin^2(pi n/L_mu). Staggered Dirac probe:
+  ## lambda_n = sin^2 p_n with p_n = (2 pi n + pi [antiperiodic])/L_mu, since in free field
+  ## D^2 = sum_mu D_mu^2 (the cross terms anticommute) and D_mu^2 is the two-step Laplacian / 4.
+  ## Continuous flow time, per point and colour.
+  ## C0 = (1/V) sum_p lambda_p^2 exp(-2 t lambda_p), lambda_p = sum_mu lambda_mu (the free value of
+  ## <|Delta chi|^2>, or <|D^2 psi|^2>): sum_mu e_mu prod_{nu != mu} a_nu + sum_{mu != nu} c_mu c_nu prod_{rho != mu,nu} a_rho,
+  ## with e_mu = (1/L_mu) sum_n lambda_n^2 exp(-2 t lambda_n).
   let nd = geom.len
   var a, c, e = newSeq[float](nd)
   for mu in 0..<nd:
     let L = geom[mu]
     for n in 0..<L:
-      let s = sin(PI*n.float/L.float)
-      let p2 = 4.0*s*s
+      let p2 = if dirac:
+                 let s = sin((2.0*PI*n.float + (if periodic[mu]: 0.0 else: PI))/L.float)
+                 s*s
+               else:
+                 let s = sin(PI*n.float/L.float)
+                 4.0*s*s
       let w = exp(-2.0*t*p2)
       a[mu] += w
       c[mu] += p2*w
@@ -244,7 +281,8 @@ proc sci(x: float): string = x.formatFloat(ffScientific, 15)
 proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, indexInGroup: seq[int];
                        tmaxOf: seq[float]; groupInfo: seq[string]; kind: FlowKind; c1: float;
                        meas: seq[MeasurementKind]; stepSizes, maxFlowTimes: seq[float]; withFree: bool;
-                       nhypAlpha: seq[float]; gaugeLog, probeLog: File) =
+                       nhypAlpha: seq[float]; periodic: seq[bool]; diracOp: DiracOperator;
+                       gaugeLog, probeLog: File) =
   ## Flow the gauge field and the probes together. In each Runge--Kutta stage
   ## the probe uses the links of that stage (Luescher's scheme), before the
   ## links are advanced; the gauge update is alphasflow's.
@@ -256,11 +294,13 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
   let cf = (nc*nc - 1.0)/(2.0*nc)
   let g2norm = 8.0*PI*PI/(3.0*cf)
   let gc = case kind
-    of WilsonFlow, StaticLinks: GaugeActionCoeffs(plaq: 1.0)
+    of WilsonFlow, StaticLinks, DiracLinks: GaugeActionCoeffs(plaq: 1.0)
     of SymanzikFlow: Symanzik(1.0)
     of RectangleFlow: gaugeActRect(1.0, c1)
   let label = if kind == RectangleFlow: $kind & "(c1=" & $c1 & ")" else: $kind
-  let staticLinks = kind == StaticLinks
+  let dirac = kind == DiracLinks
+  let staticLinks = kind in {StaticLinks, DiracLinks}
+  if dirac and withFree: qexError "free-probe is not available for Dirac flows"
 
   var u = u0.newOneOf()
   var p = u0.newOneOf()
@@ -269,12 +309,18 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
     for mu in 0..<nd: u[mu] := u0[mu]
   var smearedPlaquette = NaN
   if nhypAlpha.len > 0:
-    if not staticLinks: qexError "nHYP smearing is available for static flows only"
+    if not staticLinks: qexError "nHYP smearing is available for static and Dirac flows only"
     let coef = HypCoefs(alpha1: nhypAlpha[0], alpha2: nhypAlpha[1], alpha3: nhypAlpha[2])
     coef.smear(u0, u)
     let plq = u.plaq
     let nl = plq.len div 2
     smearedPlaquette = plq[0..<nl].sum + plq[nl..^1].sum
+  if dirac:
+    # fermion boundary conditions and staggered phases on the (smeared) links, as in the HMC
+    threads:
+      u.setBC(periodic)
+      threadBarrier()
+      u.stagPhase()
 
   let nf = if withFree: ns else: 0
   var chi, dchi = newSeq[V](ns)
@@ -301,7 +347,38 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
   var pb = ul.newTransporters(chi[0], -1)
   var hf = newShifters(chi[0], 1)
   var hb = newShifters(chi[0], -1)
+  # Dirac flows: the staggered operator in the phased links (it shares the link fields) and
+  # work vectors; built only for them, since its even/odd shifts constrain the layout
+  var stag: typeof(newStag(ul, chi[0]))
+  var wv, ws, wt: V
+  if dirac:
+    syncLinks()
+    stag = newStag(ul, chi[0])
+    wv = eta[0].newOneOf()
+    ws = eta[0].newOneOf()
+    wt = eta[0].newOneOf()
   var t = 0.0
+
+  template hop(r, mu, x: untyped) =
+    ## r = D_mu x = (1/2) [U_mu(.) x(.+mu) - U_mu(.-mu)^dag x(.-mu)] in the phased links that pf, pb
+    ## carry (the staggered phase eta_mu is in the links); inside a threads block.
+    r := 0.5*(pf[mu]^*x)
+    r -= 0.5*(pb[mu]^*x)
+
+  template applyDirac(r, x: untyped) =
+    ## r = P x inside a threads block, P = (sum_mu D_mu)^2 (QEX stagD twice) or sum_mu D_mu^2.
+    ## Uses wv and ws; x and r must be neither.
+    if diracOp == DslashSquared:
+      stag.D(wv, x, 0.0)
+      threadBarrier()
+      stag.D(r, wv, 0.0)
+      threadBarrier()
+    else:
+      r := 0
+      for mu in 0..<nd:
+        hop(ws, mu, x)
+        r += 0.5*(pf[mu]^*ws)
+        r -= 0.5*(pb[mu]^*ws)
 
   template gaugeGradient() =
     ## alphasflow's force (QEX gaugeForce, 1/Nc normalization).
@@ -328,6 +405,13 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
     let ce = c*eps
     for k in 0..<ns:
       if t + eps > tmaxOf[k] + 1e-9: continue
+      if dirac:
+        threads:
+          applyDirac(lapv, chi[k])
+          if a == 0.0: dchi[k] := ce*lapv
+          else: dchi[k] := ce*lapv + a*dchi[k]
+          chi[k] += dchi[k]
+        continue
       threads:
         lapv := (-2.0*nd.float)*chi[k]
         for mu in 0..<nd:
@@ -386,16 +470,65 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
         let c0 = lapv.norm2
         threadMaster: n = c0
       n/norm
+    template diracMoments(x: untyped; norm: float; check: bool): tuple[a, bs, bt, c: float] =
+      ## Dirac probe, per point and colour: A = |x|^2, B_mu and C = |P x|^2, with
+      ##   (sum_mu D_mu)^2: B_mu = (1/2) Re<D x, D_mu x>,  sum_mu D_mu^2: B_mu = (1/2) |D_mu x|^2,
+      ## so that B = sum_mu B_mu = -(1/2) Re<x, P x> = -(1/4) dA/dt either way. With check, the
+      ## relative difference between QEX's stagD and sum_mu D_mu from the transporters is printed.
+      var n, c, dd, dn: float
+      var r: array[8, float]
+      threads:
+        let a0 = x.norm2
+        threadMaster: n = a0
+        if diracOp == DslashSquared:
+          stag.D(wv, x, 0.0)
+          threadBarrier()
+          if check: wt := 0
+          for mu in 0..<nd:
+            hop(ws, mu, x)
+            let r0 = redot(wv, ws)
+            threadMaster: r[mu] = r0
+            if check: wt += ws
+          if check:
+            wt -= wv
+            let d0 = wt.norm2
+            let d1 = wv.norm2
+            threadMaster:
+              dd = d0
+              dn = d1
+          stag.D(lapv, wv, 0.0)
+          threadBarrier()
+        else:
+          lapv := 0
+          for mu in 0..<nd:
+            hop(ws, mu, x)
+            let r0 = ws.norm2
+            threadMaster: r[mu] = r0
+            lapv += 0.5*(pf[mu]^*ws)
+            lapv -= 0.5*(pb[mu]^*ws)
+        let c0 = lapv.norm2
+        threadMaster: c = c0
+      if check:
+        echo "CHECK ", label, " |D psi (stagD) - sum_mu D_mu psi (transporters)|^2 / |D psi|^2 = ", sci(dd/dn)
+      var bs, bt = 0.0
+      for mu in 0..<nd:
+        if mu < nd-1: bs += 0.5*r[mu]/norm
+        else: bt += 0.5*r[mu]/norm
+      (n/norm, bs, bt, c/norm)
     for k in 0..<ns:
       if t > tmaxOf[k] + 1e-9: continue
       let g = groupOf[k]
-      let (a, bs, bt) = kinetic(chi[k], pf, etaNorm[k])
+      var a, bs, bt, c: float
+      if dirac:
+        (a, bs, bt, c) = diracMoments(chi[k], etaNorm[k], diracOp == DslashSquared and k == 0 and t == 0.0)
+      else:
+        (a, bs, bt) = kinetic(chi[k], pf, etaNorm[k])
+        if staticLinks: c = secondMoment(chi[k], pf, pb, etaNorm[k])
       asum[g] += a
       bsum[g] += bs + bt
       inc count[g]
       var values = @[a, bs, bt]
       if staticLinks:
-        let c = secondMoment(chi[k], pf, pb, etaNorm[k])
         csum[g] += c
         values.add c
       if withFree:
@@ -405,7 +538,7 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
         values.add @[af, bfs, bft]
         if staticLinks: values.add secondMoment(chif[k], hf, hb, etaNorm[k])
       probeLog.write "PROBE " & ts & " " & $g & " " & $indexInGroup[k] & " " & values.map(sci).join(" ") & "\n"
-    let (a0, b0mu, c0) = freeProbe(geom, t)
+    let (a0, b0mu, c0) = freeProbe(geom, t, dirac, periodic)
     var b0s, b0t = 0.0
     for mu in 0..<nd:
       if mu < nd-1: b0s += b0mu[mu]
@@ -422,7 +555,7 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
       let am = asum[g]/count[g].float
       let bm = bsum[g]/count[g].float
       let dp = 8.0*t*bm/am
-      let g2 = g2norm*(dp - d0)
+      let g2 = if dirac: 4.0/dp - 1.0 else: g2norm*(dp - d0)
       probeLog.write "DP " & ts & " " & $g & " " & [dp, g2].map(sci).join(" ") & "\n"
       if staticLinks:
         let cm = csum[g]/count[g].float
@@ -434,9 +567,20 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
         let bfm = bfsum[g]/count[g].float
         let dpcv = 8.0*t*(bm - bfm + b0)/(am - afm + a0)
         probeLog.write "DPCV " & ts & " " & $g & " " & [dpcv, g2norm*(dpcv - d0)].map(sci).join(" ") & "\n"
-      echo "PROBE ", label, " ", ts, " group ", g, " dP ", dp.formatFloat(ffDecimal, 12), " g2P ", g2.formatFloat(ffDecimal, 12)
+      if dirac:
+        echo "PROBE ", label, " ", ts, " group ", g, " d_psi ", dp.formatFloat(ffDecimal, 12), " 4/d_psi-1 ", g2.formatFloat(ffDecimal, 12)
+      else:
+        echo "PROBE ", label, " ", ts, " group ", g, " dP ", dp.formatFloat(ffDecimal, 12), " g2P ", g2.formatFloat(ffDecimal, 12)
 
-  if staticLinks and nhypAlpha.len > 0:
+  if dirac:
+    let op = if diracOp == DslashSquared: "D^2 = (sum_mu D_mu)^2 (QEX stagD)" else: "sum_mu D_mu^2"
+    var bcs = ""
+    for mu in 0..<nd: bcs.add(if periodic[mu]: 'p' else: 'a')
+    probeLog.write "# Staggered Dirac probe d psi/dt = P psi, P = " & op & ", massless, in the " &
+      (if nhypAlpha.len > 0: "nHYP-smeared (alpha = " & $nhypAlpha & ", smeared plaquette " &
+         smearedPlaquette.formatFloat(ffDecimal, 15) & ") " else: "") &
+      "unflowed links (no gauge flow), staggered phases, fermion boundary conditions " & bcs & "\n"
+  elif staticLinks and nhypAlpha.len > 0:
     probeLog.write "# Noise probe in the nHYP-smeared unflowed links (no gauge flow), alpha = " & $nhypAlpha &
       ", smeared plaquette " & smearedPlaquette.formatFloat(ffDecimal, 15) & "\n"
   elif staticLinks:
@@ -454,15 +598,25 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
     probeLog.write "# PROBE t group source A B_spatial B_temporal" & cCol & " A_free B_free_spatial B_free_temporal" & cfCol & "\n"
   else:
     probeLog.write "# PROBE t group source A B_spatial B_temporal" & cCol & "\n"
-  probeLog.write "#   A = <|chi_t|^2>, B = (1/2) sum_mu <|V_mu chi_t(x+mu) - chi_t(x)|^2>; B_spatial sums mu < nd-1\n"
-  if withFree:
-    probeLog.write "#   A_free, B_free: the same noise evolved with unit links\n"
-  if staticLinks:
-    probeLog.write "#   C = <|Delta chi_t|^2> = -dB/dt\n"
-    probeLog.write "# EXACT t A0 B0_spatial B0_temporal dP0 C0 D0   (exact free values on this lattice, continuous flow time; dP0 = 8 t B0/A0, D0 = 8 t^2 (C0/A0 - 4 B0^2/A0^2))\n"
+  if dirac:
+    probeLog.write "#   A = <|psi_t|^2>, B = -(1/2) Re<psi_t, P psi_t> = -(1/4) dA/dt = sum_mu B_mu, with D_mu psi = (1/2) [U_mu psi(x+mu) - U_mu(x-mu)^dag psi(x-mu)]\n"
+    if diracOp == DslashSquared:
+      probeLog.write "#   and B_mu = (1/2) Re<D psi_t, D_mu psi_t>; B_spatial sums mu < nd-1\n"
+    else:
+      probeLog.write "#   and B_mu = (1/2) <|D_mu psi_t|^2>; B_spatial sums mu < nd-1\n"
+    probeLog.write "#   C = <|P psi_t|^2> = -dB/dt\n"
+    probeLog.write "# EXACT t A0 B0_spatial B0_temporal dP0 C0 D0   (exact free values on this lattice, continuous flow time: -P has eigenvalues sum_mu sin^2 p_mu, p_mu = (2 pi n + pi [antiperiodic])/L_mu; dP0 = 8 t B0/A0, D0 = 8 t^2 (C0/A0 - 4 B0^2/A0^2))\n"
+    probeLog.write "# DP t group d_psi 4/d_psi-1   (source averages over the group: d_psi = 8 t B/A)\n"
   else:
-    probeLog.write "# EXACT t A0 B0_spatial B0_temporal dP0   (exact free values on this lattice, continuous flow time; dP0 = 8 t B0/A0)\n"
-  probeLog.write "# DP t group dP g2P   (source averages over the group: dP = 8 t B/A, g2P = 8 pi^2/(3 C_F) (dP - dP0))\n"
+    probeLog.write "#   A = <|chi_t|^2>, B = (1/2) sum_mu <|V_mu chi_t(x+mu) - chi_t(x)|^2>; B_spatial sums mu < nd-1\n"
+    if withFree:
+      probeLog.write "#   A_free, B_free: the same noise evolved with unit links\n"
+    if staticLinks:
+      probeLog.write "#   C = <|Delta chi_t|^2> = -dB/dt\n"
+      probeLog.write "# EXACT t A0 B0_spatial B0_temporal dP0 C0 D0   (exact free values on this lattice, continuous flow time; dP0 = 8 t B0/A0, D0 = 8 t^2 (C0/A0 - 4 B0^2/A0^2))\n"
+    else:
+      probeLog.write "# EXACT t A0 B0_spatial B0_temporal dP0   (exact free values on this lattice, continuous flow time; dP0 = 8 t B0/A0)\n"
+    probeLog.write "# DP t group dP g2P   (source averages over the group: dP = 8 t B/A, g2P = 8 pi^2/(3 C_F) (dP - dP0))\n"
   if withFree:
     probeLog.write "# DPCV t group dPcv g2Pcv   (dPcv = 8 t (B - B_free + B0)/(A - A_free + A0), g2Pcv = 8 pi^2/(3 C_F) (dPcv - dP0))\n"
   if staticLinks:
@@ -526,6 +680,10 @@ when isMainModule:
   var u = newGaugeP(lo, gaugePrecision)
   echo "precision: gauge ", gaugePrecision, ", probe ", probePrecision
   if filename.len > 0: u.readGauge(filename & "_" & cfg & ".lat")
+  elif cmd.hasKey("unit-links") and cmd["unit-links"].getInt() != 0:
+    echo "no --base-filename, --unit-links=1: flowing unit links (free-field check)"
+    threads:
+      for mu in 0..<u.len: u[mu] := 1
   else:
     echo "no --base-filename: flowing a random regression field"
     var rg = lo.newRNGField(RngMilc6, 20261202'u64)
@@ -610,6 +768,25 @@ when isMainModule:
         qexError "flow " & flow.key & ": \"smearing\" must be \"nhyp\", with \"nhyp-alpha\": [a1, a2, a3]"
       nhypAlpha = flow.val["nhyp-alpha"].getFloatSeq()
       if nhypAlpha.len != 3: qexError "flow " & flow.key & ": \"nhyp-alpha\" needs three values"
+    var periodic: seq[bool]
+    var diracOp = DslashSquared
+    if kind == DiracLinks:
+      if not flow.val.hasKey("bc"):
+        qexError "flow " & flow.key & " needs \"bc\": the fermion boundary conditions, e.g. \"pppa\""
+      let bc = flow.val["bc"].getStr()
+      if bc.len != nd or bc.anyIt(it notin {'p', 'a'}):
+        qexError "flow " & flow.key & ": \"bc\" needs " & $nd & " characters p or a, got " & bc
+      periodic = bc.mapIt(it == 'p')
+      for L in latLayout:
+        if L mod 2 != 0: qexError "staggered phases need even lattice extents, got " & $latLayout
+      if not flow.val.hasKey("operator"):
+        qexError "flow " & flow.key & " needs \"operator\": \"dslash-squared\" ((sum_mu D_mu)^2) or \"sum-dmu-squared\" (sum_mu D_mu^2)"
+      diracOp = case flow.val["operator"].getStr()
+        of "dslash-squared": DslashSquared
+        of "sum-dmu-squared": SumDmuSquared
+        else:
+          qexError "flow " & flow.key & ": \"operator\" must be \"dslash-squared\" or \"sum-dmu-squared\""
+          DslashSquared
     var meas: seq[MeasurementKind]
     for m in flow.val["measurements"].items: meas.add m.getStr().toMeasurementKind()
     if stepSizes.len != maxFlowTimes.len:
@@ -622,7 +799,7 @@ when isMainModule:
       gaugeLog = open("/dev/null", fmWrite)
       probeLog = open("/dev/null", fmWrite)
     runProbeFlow(u, eta, etaNorm, groupOf, indexInGroup, tmaxOf, groupInfo, kind, c1, meas,
-                 stepSizes, maxFlowTimes, withFree, nhypAlpha, gaugeLog, probeLog)
+                 stepSizes, maxFlowTimes, withFree, nhypAlpha, periodic, diracOp, gaugeLog, probeLog)
     gaugeLog.close()
     probeLog.close()
 
