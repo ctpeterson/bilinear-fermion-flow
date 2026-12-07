@@ -13,9 +13,9 @@
 ## uploaded; the backward links that sit on the neighbouring rank (F at n - mu, N at n - 3mu across
 ## the boundary) are uploaded as small ghost-link arrays. Only probe vectors move during the flow.
 ##
-## Communication. Two communicators: the world (all ranks) and the node (ranks sharing memory, from
-## MPI_Comm_split_type(MPI_COMM_TYPE_SHARED)). Each rank drives the GPU numbered by its rank within
-## the node, so every rank must see all GPUs of its node. A halo (depth 1 for one-link staggered,
+## Communication. Two communicators: the world (all ranks) and the node (ranks with the same host
+## name). Each rank drives the GPU numbered by its rank within the node, so every rank must see all
+## GPUs of its node. A halo (depth 1 for one-link staggered,
 ## 3 for HISQ) goes to a neighbour on the same node by inter-process memory (CUDA/HIP IPC): the
 ## sending rank's pack kernel writes straight into the neighbour's ghost buffer, over NVLink on
 ## NVIDIA nodes, and the node's ranks then meet at a barrier of the node communicator. Halos to
@@ -99,28 +99,45 @@ proc mpiCheck(code: cint, what: string) =
 
 # ----------------------------------------------------------------------------- communicators
 
+proc MPI_Get_processor_name(name: cstring, len: ptr cint): cint {.importc, header: "mpi.h".}
+
 proc newDevComm*(ranksPerNode = 0): DevComm =
-  ## World and node communicators; selects this rank's GPU. ranksPerNode > 0 splits each
-  ## shared-memory node into groups of that many consecutive ranks (to run the inter-node code
-  ## path on one machine); the GPU is still chosen by the rank within the physical node.
+  ## World and node communicators; selects this rank's GPU. The ranks of a node are those with the
+  ## same host name (MPI_COMM_TYPE_SHARED is not used: under some launchers, e.g. srun with PMIx,
+  ## MPI does not learn which ranks share a node and puts every rank on a node of its own).
+  ## ranksPerNode > 0 splits each node into groups of that many consecutive ranks (to run the
+  ## inter-node code path on one machine); the GPU is still chosen by the rank within the host.
   result.world = MPI_COMM_WORLD
   var r, s: cint
   mpiCheck(MPI_Comm_rank(MPI_COMM_WORLD, addr r), "Comm_rank")
   mpiCheck(MPI_Comm_size(MPI_COMM_WORLD, addr s), "Comm_size")
   result.rank = r
   result.size = s
-  var shm: MPI_Comm
-  mpiCheck(MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, addr shm), "Comm_split_type")
+  const width = 256
+  var name = newString(1024)
+  var nlen: cint
+  mpiCheck(MPI_Get_processor_name(name.cstring, addr nlen), "Get_processor_name")
+  var mine = newString(width)
+  for i in 0..<min(nlen.int, width - 1): mine[i] = name[i]
+  var all = newString(width*s.int)
+  mpiCheck(MPI_Allgather(addr mine[0], width, MPI_CHAR, addr all[0], width, MPI_CHAR, MPI_COMM_WORLD), "Allgather")
+  var host = r.int   # lowest world rank on this host
+  for q in 0..<s.int:
+    if all[q*width ..< (q+1)*width] == mine:
+      host = q
+      break
+  var hostComm: MPI_Comm
+  mpiCheck(MPI_Comm_split(MPI_COMM_WORLD, cint host, r, addr hostComm), "Comm_split")
   var sr: cint
-  mpiCheck(MPI_Comm_rank(shm, addr sr), "Comm_rank")
+  mpiCheck(MPI_Comm_rank(hostComm, addr sr), "Comm_rank")
   let ndev = gpuDeviceCount()
   if ndev < 1: qexError "no GPU visible to rank " & $r
   result.device = sr.int mod ndev
   gpuSelect(result.device)
   if ranksPerNode > 0:
-    mpiCheck(MPI_Comm_split(shm, cint(sr.int div ranksPerNode), sr, addr result.node), "Comm_split")
+    mpiCheck(MPI_Comm_split(hostComm, cint(sr.int div ranksPerNode), sr, addr result.node), "Comm_split")
   else:
-    result.node = shm
+    result.node = hostComm
   var nr, ns: cint
   mpiCheck(MPI_Comm_rank(result.node, addr nr), "Comm_rank")
   mpiCheck(MPI_Comm_size(result.node, addr ns), "Comm_size")
