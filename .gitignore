@@ -1,7 +1,7 @@
 bin/
 build/qex/
 build/deps/
-build/qex-build/
+build/qex-build*/
 build/nim-*/
 build/.nim-install.*
 __pycache__/

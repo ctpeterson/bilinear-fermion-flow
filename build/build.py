@@ -7,7 +7,8 @@ targets   probeflow  bin/probeflow  gauge gradient flow with the noise probe (sr
           all        every target (the default)
 commands  show       print the Nim compiler, QEX, QMP/QIO and the QEX configure options
           test       build, then a small end-to-end check in a temporary directory
-          clean      remove bin/ and build/qex-build/ (keeps QEX, QMP/QIO and Nim)
+          clean      remove bin/ and build/qex-build/ (with GPU set: build/qex-build-<GPU>/; keeps QEX,
+                     QMP/QIO and Nim)
           help       this text
 
 Whatever is missing is fetched or built inside build/ (ignored by git):
@@ -24,6 +25,16 @@ PREC=S for single); JOBS=<number of CPUs>. The number of colours is a Nim option
 Mixed precision is a Nim option too: -- -d:gaugePrecision=S (gauge flow and its measurements in
 single, probe in double) or -- -d:probePrecision=S.
 Extra Nim options after "--" are passed to every target, e.g.  ./build.py -- -d:defPrec=S
+
+GPU builds: GPU=hip or GPU=cuda runs the Dirac flows on GPUs (one per MPI rank; see probeflow.nim).
+They configure QEX in build/qex-build-<GPU>/, so a CPU build next to them stays as it is, and the
+MPI wrapper ($MPICXX) then drives the GPU compiler (OMPI_CXX / MPICH_CXX are set to it):
+  GPU=hip   hipcc ($HIPCC); GPU_ARCH = the --offload-arch, default: what amdgpu-arch reports.
+  GPU=cuda  nvcc ($NVCC) through build/nvcc-wrap, which hands host-only options to the host
+            compiler ($CUDA_HOST_CXX, default g++, which must be one the CUDA version supports);
+            GPU_ARCH = the -arch, default sm_80 (A100).
+The GPU binary still goes to bin/probeflow, so build it from its own directory when a CPU build
+should stay next to it. Then ./build.py test also compares the GPU and CPU Dirac flows on one rank.
 """
 
 import json
@@ -40,8 +51,12 @@ import time
 HERE = Path(__file__).resolve().parent  # build/
 ROOT = HERE.parent
 SOURCES = {"probeflow": ROOT / "src" / "qex" / "probeflow.nim"}
+MODULES = [ROOT / "src" / "qex" / m for m in ("devfield.nim", "devdirac.nim")]  # imported by probeflow
 ORDER = ["probeflow"]
-QEX_BUILD = HERE / "qex-build"
+GPU = os.environ.get("GPU", "")
+if GPU not in ("", "hip", "cuda"):
+    sys.exit("GPU must be hip or cuda (or unset for a CPU build)")
+QEX_BUILD = HERE / ("qex-build-" + GPU if GPU else "qex-build")
 
 
 def say(text):
@@ -117,15 +132,46 @@ def qmp_qio(qex, fetch):
     return qmp, qio
 
 
+def gpu_arch():
+    """The GPU target: $GPU_ARCH, else sm_80 for CUDA or the first GPU amdgpu-arch reports."""
+    if os.environ.get("GPU_ARCH"):
+        return os.environ["GPU_ARCH"]
+    if GPU == "cuda":
+        return "sm_80"
+    for probe in ("amdgpu-arch", "/opt/rocm/llvm/bin/amdgpu-arch", "offload-arch", "/opt/rocm/bin/offload-arch"):
+        path = shutil.which(probe)
+        if path:
+            arch = output([path])[1].split()
+            if arch and arch[0].startswith("gfx"):
+                return arch[0]
+    sys.exit("set GPU_ARCH (e.g. gfx1201 or gfx90a): amdgpu-arch found no GPU")
+
+
+def gpu_env():
+    """Environment for configure and make: the MPI wrapper calls the GPU compiler."""
+    if GPU == "hip":
+        cxx = tool("hipcc", "HIPCC")
+    elif GPU == "cuda":
+        cxx = str(HERE / "nvcc-wrap")
+    else:
+        return {}
+    return {"OMPI_CXX": cxx, "MPICH_CXX": cxx, "PF_GPU_ARCH": gpu_arch()}
+
+
 def configure_options(qmp, qio, mpicxx):
     jobs = os.environ.get("JOBS", str(os.cpu_count() or 2))
     prec = os.environ.get("PREC", "D")
     if prec not in ("D", "S"):
         sys.exit("PREC must be D (double) or S (single)")
     nimargs = [f"--parallelBuild:{jobs}", f"-d:defPrec={prec}", f"-d:precision={prec}"]
+    speed = f"-O3 -march={os.environ.get('CPU_ARCH', 'native')}"  # with CUDA, nvcc-wrap hands it to the host compiler
+    if GPU:
+        nimargs.append(f"-d:gpu={GPU}")
+    if GPU == "hip":
+        speed += f" --offload-arch={gpu_arch()}"
     return ["ccDef:cpp", f"cpp:{mpicxx}", f"ldpp:{mpicxx}", "cppflagsAlways:-g",
             f"ldppflags:-g -ldl -Wl,-rpath,{qio}/lib", "simd:auto",
-            f"cppflagsSpeed:-O3 -march={os.environ.get('CPU_ARCH', 'native')}",
+            f"cppflagsSpeed:{speed}",
             f"qmpDir:{qmp}", f"qioDir:{qio}", "nimargs:@" + json.dumps(nimargs)]
 
 
@@ -133,10 +179,10 @@ def configure(qex, nim, options):
     """Run QEX's configure in build/qex-build when it has not been run with these options."""
     QEX_BUILD.mkdir(exist_ok=True)
     stamp = QEX_BUILD / "configure-options.json"
-    record = {"qex": str(qex), "nim": nim, "options": options}
+    record = {"qex": str(qex), "nim": nim, "options": options, "env": gpu_env()}
     if (QEX_BUILD / "qexconfig.nims").exists() and stamp.exists() and json.loads(stamp.read_text()) == record:
         return
-    run([qex / "configure", *options], cwd=QEX_BUILD, env={"NIM": nim})
+    run([qex / "configure", *options], cwd=QEX_BUILD, env={"NIM": nim, **gpu_env()})
     stamp.write_text(json.dumps(record, indent=1) + "\n")
 
 
@@ -148,9 +194,13 @@ def build(targets, extra, nim, bin_dir):
     configure(qex, nim, options)
     bin_dir.mkdir(exist_ok=True)
     make_env = {"ARGS": " ".join(shlex.quote(a) for a in extra)} if extra else {}
+    make_env.update(gpu_env())
     for t in targets:
-        # QEX's make finds program sources in its build directory (regular files only).
+        # QEX's make finds program sources in its build directory (regular files only), and Nim
+        # finds the modules they import next to them.
         shutil.copyfile(SOURCES[t], QEX_BUILD / SOURCES[t].name)
+        for m in MODULES:
+            shutil.copyfile(m, QEX_BUILD / m.name)
         say(f"building {t} -> {bin_dir / t}")
         run(["make", t], cwd=QEX_BUILD, env=make_env)
         shutil.copy2(QEX_BUILD / "bin" / t, bin_dir / t)
@@ -165,6 +215,8 @@ def build(targets, extra, nim, bin_dir):
              f"qex {qex} {qexcommit or 'unknown'}",
              f"qmp {qmp}", f"qio {qio}",
              "configure " + " ".join(shlex.quote(o) for o in options)]
+    if GPU:
+        lines.append(f"gpu {GPU} {gpu_env()['PF_GPU_ARCH']} compiler {gpu_env()['OMPI_CXX']}")
     if extra:
         lines.append("extra Nim options " + " ".join(extra))
     (bin_dir / "BUILDINFO").write_text("\n".join(lines) + "\n")
@@ -224,6 +276,36 @@ def test(bin_dir):
             sys.exit("rectangle flow output missing")
         say(f"end-to-end check passed (41 FLOW lines; A(0) = 1; groups stop at their max-flow-time; "
             f"B = -(1/4) dA/dt to {worst:.1e})")
+    if GPU:
+        test_gpu(bin_dir)
+
+
+def test_gpu(bin_dir):
+    """Staggered and HISQ Dirac flows of a random field on one rank: GPU against CPU."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        flow = {"operator": "dslash-squared", "bc": "pppa", "step-sizes": [0.05],
+                "step-size-transition-flow-times": [0.3], "measurements": ["plaquette"]}
+        (tmp / "t.json").write_text(json.dumps({
+            "lattice-geometry": [8, 8, 8, 16],
+            "probe": {"seed": 7, "groups": [{"source": "z4", "sources": 5}]},
+            "flows": {"dirac": flow, "dirac-hisq": {**flow, "action": "hisq"}}}))
+        say(f"GPU check in {tmp}")
+        for device in ("cpu", "gpu"):
+            (tmp / device).mkdir()
+            run([bin_dir / "probeflow", "--json=t.json", f"--output-dir={device}/", f"--device={device}"],
+                cwd=tmp, env={"OMP_NUM_THREADS": "2"})
+        worst = 0.0
+        for name in ("probe-dirac_0.log", "probe-dirac-hisq_0.log"):
+            rows = {d: [l.split() for l in open(tmp / d / name) if l.startswith("PROBE")] for d in ("cpu", "gpu")}
+            if len(rows["cpu"]) != len(rows["gpu"]) or not rows["cpu"]:
+                sys.exit(f"{name}: CPU and GPU runs measured different probes")
+            for x, y in zip(rows["cpu"], rows["gpu"]):
+                for u, v in zip(x[4:], y[4:]):
+                    worst = max(worst, abs(float(u) - float(v)) / max(abs(float(u)), 1e-300))
+        if worst > 1e-12:
+            sys.exit(f"GPU and CPU Dirac flows differ: relative difference {worst:.3g}")
+        say(f"GPU check passed (staggered and HISQ Dirac flows, GPU = CPU to {worst:.1e})")
 
 
 def main():
