@@ -86,9 +86,9 @@ type
     count: int                          ## halo exchanges so far (selects the parity)
     siteMap: seq[int32]                 ## QEX local site -> device site
     nsrc*: int
-    x*, d*: DevArray[Real]              ## probe vectors and their RK3 increments
+    x*, d*: DevArray[Real]              ## probe vectors and their RK3 increments (Chebyshev: v_k, v_{k-1})
     w: DevArray[Real]                   ## D x for one batch
-    red: DevArray[float64]              ## per-site partial sums, [4 * slot + k][site]
+    red: DevArray[float64]              ## per-site partial sums, [4 * slot + k][site] ([2 * slot + k] for chebStep)
 
 template toGpu*(x: DevGeom | DevLinks): untyped = x
 template getGpu*(x: DevGeom | DevLinks, g: DevGeom | DevLinks): untyped = g
@@ -326,6 +326,28 @@ template siteNorm(i: int; g: DevGeom; lk: DevLinks; gh: GhostSet; w: DevArray[Re
         let pv = float64(Real(0.5)*acc[b][q])
         c += pv*pv
       red[(4*b + 3)*g.V + i] = c
+
+template siteCheb(i: int; g: DevGeom; lk: DevLinks; gh: GhostSet; w: DevArray[Real];
+                  woff: array[batch, int]; nb: int; x, d: DevArray[Real]; xoff: array[batch, int];
+                  s, a1, a2: Real; red: DevArray[float64]) =
+  ## d = s D w + a1 x + a2 d at site i (with w = D x, so s D^2 x), and per site |d|^2 and Re<d, x>
+  ## into red[2 b], red[2 b + 1] (one step of the Chebyshev recurrence, or of the power iteration).
+  var acc {.noinit.}: array[batch, array[nq, Real]]
+  zeroAcc(acc)
+  for mu in 0..3: dirInto(acc, g, lk, gh, w, woff, nb, i, mu)
+  for b in 0..<batch:
+    if b < nb:
+      var n2, rx = 0.0
+      for q in 0..<nq:
+        let j = xoff[b] + q*g.V + i
+        let xv = x[j]
+        var dn = s*(Real(0.5)*acc[b][q]) + a1*xv
+        if a2 != Real(0): dn += a2*d[j]
+        d[j] = dn
+        n2 += float64(dn)*float64(dn)
+        rx += float64(dn)*float64(xv)
+      red[(2*b)*g.V + i] = n2
+      red[(2*b + 1)*g.V + i] = rx
 
 template sitePack(t: int; g: DevGeom; mu, dir: int; x: DevArray[Real]; xoff: array[batch, int];
                   nb: int; dst: DevArray[Real]) =
@@ -747,6 +769,37 @@ proc measure*(op: DevDirac, srcs: seq[int]): seq[array[4, float64]] =
   result = newSeq[array[4, float64]](srcs.len)
   for k in 0..<srcs.len:
     for j in 0..3: result[k][j] = sums[4*k + j]
+
+proc chebStep*(op: DevDirac, srcs: seq[int], s, a1, a2: float): seq[array[2, float64]] =
+  ## For the given sources, with x the probe vectors and d their second vectors:
+  ## d = s D^2 x + a1 x + a2 d, and per source, summed over the lattice, |d|^2 and Re<d, x>.
+  var sums: seq[float64]
+  let woff = op.slotOffsets()
+  let sr = Real(s)
+  let a1r = Real(a1)
+  let a2r = Real(a2)
+  for bt in batches(srcs):
+    let nb = bt.len
+    let xoff = op.offsets(bt)
+    op.applyD(op.w, op.x, xoff, nb)
+    let gh = op.exchange(op.w, woff, nb)
+    let g = op.geom
+    let lk = op.links
+    let w = op.w
+    let x = op.x
+    let d = op.d
+    let red = op.red
+    devFor(g.V, i):
+      siteCheb(i, g, lk, gh, w, woff, nb, x, d, xoff, sr, a1r, a2r, red)
+    sums.add segmentSums(red, 0, 2*nb, g.V)
+  op.comm.sumAll(sums)
+  result = newSeq[array[2, float64]](srcs.len)
+  for k in 0..<srcs.len:
+    result[k] = [sums[2*k], sums[2*k + 1]]
+
+proc swapVectors*(op: DevDirac) =
+  ## Exchanges x and d of every source (the Chebyshev recurrence moves v_{k+1} from d to x).
+  swap(op.x, op.d)
 
 proc dslashOf*[F](op: DevDirac, k: int, dst: F) =
   ## dst = D psi_k, computed on the GPU (for checks against QEX).

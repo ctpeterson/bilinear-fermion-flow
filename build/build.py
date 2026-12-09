@@ -276,36 +276,85 @@ def test(bin_dir):
             sys.exit("rectangle flow output missing")
         say(f"end-to-end check passed (41 FLOW lines; A(0) = 1; groups stop at their max-flow-time; "
             f"B = -(1/4) dA/dt to {worst:.1e})")
+    test_chebyshev(bin_dir)
     if GPU:
         test_gpu(bin_dir)
 
 
+def test_chebyshev(bin_dir):
+    """Static HISQ Dirac probe on a random 8^3x16 field: the Chebyshev moments against RK3 with the same
+    noise. RK3 differs from them by its step error, which must fall as eps^3, and Richardson's
+    extrapolation of two step sizes must agree with them closely."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        base = {"operator": "dslash-squared", "action": "hisq", "bc": "pppa", "measurements": ["plaquette"],
+                "step-sizes": [0.01], "step-size-transition-flow-times": [2.0]}
+        (tmp / "t.json").write_text(json.dumps({
+            "lattice-geometry": [8, 8, 8, 16],
+            "probe": {"seed": 7, "groups": [{"source": "z4", "sources": 2},
+                                            {"source": "z4", "sources": 1, "max-flow-time": 0.5}]},
+            "flows": {"dirac-cheb": {**base, "method": "chebyshev"},
+                      "dirac-e1": {**base, "method": "rk3"},
+                      "dirac-e2": {**base, "method": "rk3", "step-sizes": [0.005]}}}))
+        say(f"Chebyshev check in {tmp}")
+        run([bin_dir / "probeflow", "--json=t.json", "--output-dir=./"], cwd=tmp, env={"OMP_NUM_THREADS": "2"})
+
+        def read(name, cheb):
+            out = {}
+            for l in open(tmp / name):
+                if l.startswith("PROBE"):
+                    x = l.split()
+                    v = [float(y) for y in x[4:]]
+                    out[(float(x[1]), x[2], x[3])] = v if cheb else [v[0], v[1] + v[2], v[3]]
+            return out
+        c, e1, e2 = read("probe-dirac-cheb_0.log", True), read("probe-dirac-e1_0.log", False), read("probe-dirac-e2_0.log", False)
+        if set(c) != set(e1) or not set(c) <= set(e2) or not c:
+            sys.exit("Chebyshev and RK3 runs wrote different flow times or sources")
+        ratio, rich = [], 0.0
+        for key, v in c.items():
+            if key[0] < 0.1:
+                continue
+            for j in range(3):
+                d1, d2 = e1[key][j] - v[j], e2[key][j] - v[j]
+                ratio.append(d1 / d2)
+                rich = max(rich, abs((8 * e2[key][j] - e1[key][j]) / 7 - v[j]) / abs(v[j]))
+        if not all(7.5 < r < 8.5 for r in ratio):
+            sys.exit(f"RK3 - Chebyshev does not fall as eps^3: ratios {min(ratio):.3g} .. {max(ratio):.3g}")
+        if rich > 1e-7:
+            sys.exit(f"Richardson extrapolation of RK3 differs from the Chebyshev moments by {rich:.3g}")
+        say(f"Chebyshev check passed (RK3 - Chebyshev falls as eps^3: ratio {min(ratio):.3f} .. {max(ratio):.3f}; "
+            f"Richardson = Chebyshev to {rich:.1e})")
+
+
 def test_gpu(bin_dir):
-    """Staggered and HISQ Dirac flows of a random field on one rank: GPU against CPU."""
+    """Staggered and HISQ Dirac flows of a random field on one rank, RK3 and Chebyshev: GPU against CPU.
+    The Chebyshev runs estimate the spectral bound on each device, so they agree to rounding of b."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         flow = {"operator": "dslash-squared", "bc": "pppa", "step-sizes": [0.05],
-                "step-size-transition-flow-times": [0.3], "measurements": ["plaquette"]}
+                "step-size-transition-flow-times": [0.3], "measurements": ["plaquette"], "method": "rk3"}
+        cheb = {**flow, "method": "chebyshev", "step-size-transition-flow-times": [2.0]}
         (tmp / "t.json").write_text(json.dumps({
             "lattice-geometry": [8, 8, 8, 16],
             "probe": {"seed": 7, "groups": [{"source": "z4", "sources": 5}]},
-            "flows": {"dirac": flow, "dirac-hisq": {**flow, "action": "hisq"}}}))
+            "flows": {"dirac": flow, "dirac-hisq": {**flow, "action": "hisq"},
+                      "dirac-cheb": cheb, "dirac-hisq-cheb": {**cheb, "action": "hisq"}}}))
         say(f"GPU check in {tmp}")
         for device in ("cpu", "gpu"):
             (tmp / device).mkdir()
             run([bin_dir / "probeflow", "--json=t.json", f"--output-dir={device}/", f"--device={device}"],
                 cwd=tmp, env={"OMP_NUM_THREADS": "2"})
         worst = 0.0
-        for name in ("probe-dirac_0.log", "probe-dirac-hisq_0.log"):
+        for name in ("probe-dirac_0.log", "probe-dirac-hisq_0.log", "probe-dirac-cheb_0.log", "probe-dirac-hisq-cheb_0.log"):
             rows = {d: [l.split() for l in open(tmp / d / name) if l.startswith("PROBE")] for d in ("cpu", "gpu")}
             if len(rows["cpu"]) != len(rows["gpu"]) or not rows["cpu"]:
                 sys.exit(f"{name}: CPU and GPU runs measured different probes")
             for x, y in zip(rows["cpu"], rows["gpu"]):
                 for u, v in zip(x[4:], y[4:]):
                     worst = max(worst, abs(float(u) - float(v)) / max(abs(float(u)), 1e-300))
-        if worst > 1e-12:
+        if worst > 1e-11:
             sys.exit(f"GPU and CPU Dirac flows differ: relative difference {worst:.3g}")
-        say(f"GPU check passed (staggered and HISQ Dirac flows, GPU = CPU to {worst:.1e})")
+        say(f"GPU check passed (staggered and HISQ Dirac flows, RK3 and Chebyshev, GPU = CPU to {worst:.1e})")
 
 
 def main():

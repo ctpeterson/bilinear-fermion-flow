@@ -107,6 +107,24 @@
 ## its own smearing, so "smearing" must not be given. Free values: -P has eigenvalues
 ## sum_mu (9/8 sin p_mu - 1/24 sin 3 p_mu)^2.
 ##
+## "method" (Dirac flows): "chebyshev" (default) or "rk3". The links are fixed, so psi_t = exp(t P) eta
+## exactly, and A, B, C are <eta, f(P) eta> for f(u) = exp(-2tu), (u/2) exp(-2tu), u^2 exp(-2tu) over the
+## eigenvalues u of -P. "chebyshev" expands f in Chebyshev polynomials T_m(Y), Y = 2u/b - 1 with a bound
+## b on the spectrum (the coefficients are modified Bessel functions of t b), and measures the moments
+## mu_m = <eta, T_m(Y) eta>/|eta|^2 by the recurrence v_{k+1} = 2 Y v_k - v_{k-1}, two moments per
+## application of P. This gives every flow time at once with no step error, at a cost that grows as
+## sqrt(t_max b) applications of P per source (about 75 to t = 37 and 140 to t = 128 for HISQ) instead
+## of four per RK3 step. The step schedule ("step-sizes", "step-size-transition-flow-times") only sets
+## the flow times written out, and the MOMENTS lines give any other. The PROBE lines carry A B C: the split
+## of B over directions needs psi_t itself and is not computed. "rk3" integrates the flow with the
+## low-storage RK3 steps of the schedule and keeps the split (validation). Chebyshev options:
+##   "chebyshev-bound": b (default: (1 + margin) x a power-iteration estimate of the largest eigenvalue
+##     of -P from source 0, |P x|^2/<x, -P x>), "chebyshev-power-iterations" (default 50),
+##   "chebyshev-margin" (default 0.1), "chebyshev-tolerance" (default 1e-12: the series is cut where its
+##     tail is below this fraction of the free A at the last flow time, over (t b)^2 for B and C).
+## |v_k|^2 <= |eta|^2 holds exactly when b bounds the spectrum; it is checked, and b grows by 1.25 and the
+## recurrence restarts if it fails. Needs probe precision D.
+##
 ## GPUs. Built with -d:gpu=hip or -d:gpu=cuda (build.py: GPU=hip|cuda), the Dirac flows with
 ## "dslash-squared" run on GPUs, one per MPI rank (src/qex/devdirac.nim); QEX still reads the
 ## configuration, smears, sets the phases and draws the noise on the host. The lattice is split
@@ -173,6 +191,15 @@ type
   DiracAction = enum
     StaggeredAction, # one-link hops in the (optionally nHYP-smeared) links
     HisqAction       # HISQ fat links and Naik links (MILC coefficients)
+  ProbeMethod = enum
+    Rk3Method,       # low-storage RK3 steps of the probe flow
+    ChebyshevMethod  # Chebyshev moments of P (static links only): no steps, every flow time at once
+  ChebSettings = object
+    meth: ProbeMethod
+    bound: float           # b >= the largest eigenvalue of -P; 0: estimated by power iteration
+    powerIterations: int   # power iterations for the estimate
+    margin: float          # b = (1 + margin) x the estimate
+    tolerance: float       # truncation of the Chebyshev series, relative (see chebOrder)
   MeasurementKind = enum
     Plaquette,
     Clover,
@@ -325,6 +352,70 @@ proc freeProbe(geom: seq[int]; t: float; dirac = false; periodic: seq[bool] = @[
 
 proc sci(x: float): string = x.formatFloat(ffScientific, 15)
 
+#[ Chebyshev moments of the static probe ]#
+
+proc besselIeScaled(z: float; mmax: int): seq[float] =
+  ## e^-z I_m(z) for m = 0..mmax (modified Bessel functions), by Miller's backward recurrence
+  ## I_{m-1} = I_{m+1} + (2m/z) I_m normalized with e^-z [I_0(z) + 2 sum_{m>0} I_m(z)] = 1.
+  result = newSeq[float](mmax + 1)
+  if z <= 0.0:
+    result[0] = 1.0
+    return
+  let n = mmax + 20 + int(sqrt(80.0*max(z, 1.0)))
+  var r = newSeq[float](n + 2)
+  r[n] = 1.0
+  for m in countdown(n, 1):
+    r[m-1] = r[m+1] + (2.0*m.float/z)*r[m]
+    if r[m-1] > 1e200:
+      for j in (m-1)..n: r[j] *= 1e-200
+  var sum = r[0]
+  for m in 1..n: sum += 2.0*r[m]
+  for m in 0..mmax: result[m] = r[m]/sum
+
+proc chebOrder(t, b, afloor, tol: float): int =
+  ## Highest Chebyshev order needed at flow time t: the smallest n whose series tail
+  ## 2 sum_{m>n} e^-z I_m(z), z = b t, is at most tol afloor / max(1, z^2). The coefficients
+  ## bound the moments' weights (|mu_m| <= 1), afloor (the free A at t) sets the scale of A, and
+  ## 1/z^2 covers B and C, which carry one and two more powers of u <= b against A ~ 1/t^2.
+  let z = b*t
+  let mcap = 60 + int(sqrt(2.0*max(z, 1.0)*760.0))
+  let ie = besselIeScaled(z, mcap)
+  let thr = tol*afloor/max(1.0, z*z)
+  var tail = 0.0
+  var m = mcap
+  while m > 0:
+    let nt = tail + 2.0*ie[m]
+    if nt > thr: return max(m, 4)
+    tail = nt
+    dec m
+  4
+
+proc chebEvaluate(mu: seq[float]; nmom: int; b: float; ie: seq[float]): tuple[a, b, c: float] =
+  ## A = <e^{-2tu}>, B = (1/2) <u e^{-2tu}>, C = <u^2 e^{-2tu}> from the moments mu_m = <T_m(y)>,
+  ## y = 2u/b - 1, where e^{-2tu} = sum_m (2 - delta_m0) (-1)^m e^-z I_m(z) T_m(y), z = t b, and
+  ## u T_m = (b/2) (T_m + (T_{m+1} + T_{|m-1|})/2). Uses mu[0..nmom+2] and ie[0..nmom].
+  var nu = newSeq[float](nmom + 2)
+  for m in 0..nmom+1: nu[m] = 0.5*b*(mu[m] + 0.5*(mu[m+1] + mu[abs(m-1)]))
+  var a, bb, c = 0.0
+  for m in 0..nmom:
+    let rho = 0.5*b*(nu[m] + 0.5*(nu[m+1] + nu[abs(m-1)]))
+    let cm = (if m == 0: 1.0 else: 2.0)*(if (m and 1) == 1: -1.0 else: 1.0)*ie[m]
+    a += cm*mu[m]
+    bb += cm*nu[m]
+    c += cm*rho
+  (a, 0.5*bb, c)
+
+proc flowGrid(stepSizes, maxFlowTimes: seq[float]): seq[float] =
+  ## The flow times of the step schedule, with the RK3 loop's arithmetic (t += eps).
+  var t = 0.0
+  result = @[0.0]
+  for i in 0..<stepSizes.len:
+    let eps = stepSizes[i]
+    let steps = round((maxFlowTimes[i] - t)/eps).int
+    for s in 0..<steps:
+      t += eps
+      result.add t
+
 proc newStag3V[G,T](g, g3: openArray[G]; v: T): auto =
   ## QEX's newStag3 (one-link hops in g, three-link hops in g3; physics/stagD) with the vector
   ## type of v, as newStag(g, v) for one-link hops.
@@ -345,7 +436,7 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
                        tmaxOf: seq[float]; groupInfo: seq[string]; kind: FlowKind; c1: float;
                        meas: seq[MeasurementKind]; stepSizes, maxFlowTimes: seq[float]; withFree: bool;
                        nhypAlpha: seq[float]; periodic: seq[bool]; diracOp: DiracOperator;
-                       action: DiracAction; useGpu: bool; gaugeLog, probeLog: File) =
+                       action: DiracAction; useGpu: bool; cheb: ChebSettings; gaugeLog, probeLog: File) =
   ## Flow the gauge field and the probes together. In each Runge--Kutta stage
   ## the probe uses the links of that stage (Luescher's scheme), before the
   ## links are advanced; the gauge update is alphasflow's.
@@ -368,6 +459,10 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
   if dirac and withFree: qexError "free-probe is not available for Dirac flows"
   if hisq and not dirac: qexError "\"action\": \"hisq\" is available for Dirac flows only"
   if hisq and nhypAlpha.len > 0: qexError "HISQ brings its own smearing: drop \"smearing\""
+  let chebOn = cheb.meth == ChebyshevMethod
+  if chebOn and not dirac: qexError "\"method\": \"chebyshev\" is available for Dirac flows only"
+  when probePrecision == "S":
+    if chebOn: qexError "the Chebyshev moments need probe precision D (single precision loses the cancellations at large t)"
   if gpuOn and diracOp != DslashSquared:
     qexError "the GPU Dirac flow implements \"dslash-squared\"; run \"sum-dmu-squared\" with --device=cpu"
 
@@ -559,6 +654,62 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
         else: dchif[k] := ce*lapv + a*dchif[k]
         chif[k] += dchif[k]
 
+  when gpuBackend != "":
+    template gpuCheck() =
+      ## The GPU's D psi of source 0 against QEX's stagD in the same links.
+      var dd, dn: float
+      op.dslashOf(0, wv)
+      threads:
+        stag.D(ws, chi[0], 0.0)
+        threadBarrier()
+        wt := wv - ws
+        let d0 = wt.norm2
+        let d1 = ws.norm2
+        threadMaster:
+          dd = d0
+          dn = d1
+      echo "CHECK ", label, " |D psi (GPU) - D psi (QEX stagD)|^2 / |D psi|^2 = ", sci(dd/dn)
+
+  template timeLines(asum, bsum, csum, afsum, bfsum: seq[float]; count: seq[int]) =
+    ## The EXACT line and each group's DP (DPCV) and SPREAD lines at flow time t, from the sums
+    ## over the group's sources.
+    block:
+      let ts = t.formatFloat(ffDecimal, 3)
+      let ng = groupInfo.len
+      let (a0, b0mu, c0) = freeProbe(geom, t, dirac, periodic, hisq)
+      var b0s, b0t = 0.0
+      for mu in 0..<nd:
+        if mu < nd-1: b0s += b0mu[mu]
+        else: b0t += b0mu[mu]
+      let b0 = b0s + b0t
+      let d0 = 8.0*t*b0/a0
+      let s0 = 8.0*t*t*(c0/a0 - 4.0*b0*b0/(a0*a0))
+      if staticLinks:
+        probeLog.write "EXACT " & ts & " " & [a0, b0s, b0t, d0, c0, s0].map(sci).join(" ") & "\n"
+      else:
+        probeLog.write "EXACT " & ts & " " & [a0, b0s, b0t, d0].map(sci).join(" ") & "\n"
+      for g in 0..<ng:
+        if count[g] == 0: continue
+        let am = asum[g]/count[g].float
+        let bm = bsum[g]/count[g].float
+        let dp = 8.0*t*bm/am
+        let g2 = if dirac: 4.0/dp - 1.0 else: g2norm*(dp - d0)
+        probeLog.write "DP " & ts & " " & $g & " " & [dp, g2].map(sci).join(" ") & "\n"
+        if staticLinks:
+          let cm = csum[g]/count[g].float
+          let spread = 8.0*t*t*(cm/am - 4.0*bm*bm/(am*am))
+          probeLog.write "SPREAD " & ts & " " & $g & " " & [spread, s0].map(sci).join(" ") & "\n"
+          echo "SPREAD ", label, " ", ts, " group ", g, " D ", spread.formatFloat(ffDecimal, 12), " D0 ", s0.formatFloat(ffDecimal, 12)
+        if withFree:
+          let afm = afsum[g]/count[g].float
+          let bfm = bfsum[g]/count[g].float
+          let dpcv = 8.0*t*(bm - bfm + b0)/(am - afm + a0)
+          probeLog.write "DPCV " & ts & " " & $g & " " & [dpcv, g2norm*(dpcv - d0)].map(sci).join(" ") & "\n"
+        if dirac:
+          echo "PROBE ", label, " ", ts, " group ", g, " d_psi ", dp.formatFloat(ffDecimal, 12), " 4/d_psi-1 ", g2.formatFloat(ffDecimal, 12)
+        else:
+          echo "PROBE ", label, " ", ts, " group ", g, " dP ", dp.formatFloat(ffDecimal, 12), " g2P ", g2.formatFloat(ffDecimal, 12)
+
   template measure() =
     if not staticLinks or t == 0.0:
       let gline = (if staticLinks: u0 else: u).gaugeLine(meas, t)
@@ -571,20 +722,7 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
     var gpuValues = newSeq[array[4, float]](ns)   # GPU: |psi|^2, Re<D psi, D_s psi>, Re<D psi, D_t psi>, |D^2 psi|^2
     when gpuBackend != "":
       if gpuOn:
-        if t == 0.0:
-          # the GPU's D psi of source 0 against QEX's stagD in the same links
-          var dd, dn: float
-          op.dslashOf(0, wv)
-          threads:
-            stag.D(ws, chi[0], 0.0)
-            threadBarrier()
-            wt := wv - ws
-            let d0 = wt.norm2
-            let d1 = ws.norm2
-            threadMaster:
-              dd = d0
-              dn = d1
-          echo "CHECK ", label, " |D psi (GPU) - D psi (QEX stagD)|^2 / |D psi|^2 = ", sci(dd/dn)
+        if t == 0.0: gpuCheck()
         var active: seq[int]
         for k in 0..<ns:
           if t <= tmaxOf[k] + 1e-9: active.add k
@@ -697,39 +835,7 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
         values.add @[af, bfs, bft]
         if staticLinks: values.add secondMoment(chif[k], hf, hb, etaNorm[k])
       probeLog.write "PROBE " & ts & " " & $g & " " & $indexInGroup[k] & " " & values.map(sci).join(" ") & "\n"
-    let (a0, b0mu, c0) = freeProbe(geom, t, dirac, periodic, hisq)
-    var b0s, b0t = 0.0
-    for mu in 0..<nd:
-      if mu < nd-1: b0s += b0mu[mu]
-      else: b0t += b0mu[mu]
-    let b0 = b0s + b0t
-    let d0 = 8.0*t*b0/a0
-    let s0 = 8.0*t*t*(c0/a0 - 4.0*b0*b0/(a0*a0))
-    if staticLinks:
-      probeLog.write "EXACT " & ts & " " & [a0, b0s, b0t, d0, c0, s0].map(sci).join(" ") & "\n"
-    else:
-      probeLog.write "EXACT " & ts & " " & [a0, b0s, b0t, d0].map(sci).join(" ") & "\n"
-    for g in 0..<ng:
-      if count[g] == 0: continue
-      let am = asum[g]/count[g].float
-      let bm = bsum[g]/count[g].float
-      let dp = 8.0*t*bm/am
-      let g2 = if dirac: 4.0/dp - 1.0 else: g2norm*(dp - d0)
-      probeLog.write "DP " & ts & " " & $g & " " & [dp, g2].map(sci).join(" ") & "\n"
-      if staticLinks:
-        let cm = csum[g]/count[g].float
-        let spread = 8.0*t*t*(cm/am - 4.0*bm*bm/(am*am))
-        probeLog.write "SPREAD " & ts & " " & $g & " " & [spread, s0].map(sci).join(" ") & "\n"
-        echo "SPREAD ", label, " ", ts, " group ", g, " D ", spread.formatFloat(ffDecimal, 12), " D0 ", s0.formatFloat(ffDecimal, 12)
-      if withFree:
-        let afm = afsum[g]/count[g].float
-        let bfm = bfsum[g]/count[g].float
-        let dpcv = 8.0*t*(bm - bfm + b0)/(am - afm + a0)
-        probeLog.write "DPCV " & ts & " " & $g & " " & [dpcv, g2norm*(dpcv - d0)].map(sci).join(" ") & "\n"
-      if dirac:
-        echo "PROBE ", label, " ", ts, " group ", g, " d_psi ", dp.formatFloat(ffDecimal, 12), " 4/d_psi-1 ", g2.formatFloat(ffDecimal, 12)
-      else:
-        echo "PROBE ", label, " ", ts, " group ", g, " dP ", dp.formatFloat(ffDecimal, 12), " g2P ", g2.formatFloat(ffDecimal, 12)
+    timeLines(asum, bsum, csum, afsum, bfsum, count)
 
   if dirac and hisq:
     let opName = if diracOp == DslashSquared: "D^2 = (sum_mu D_mu)^2 (QEX stagD)" else: "sum_mu D_mu^2"
@@ -767,6 +873,8 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
   let cfCol = if staticLinks: " C_free" else: ""
   if withFree:
     probeLog.write "# PROBE t group source A B_spatial B_temporal" & cCol & " A_free B_free_spatial B_free_temporal" & cfCol & "\n"
+  elif chebOn:
+    probeLog.write "# PROBE t group source A B C\n"
   else:
     probeLog.write "# PROBE t group source A B_spatial B_temporal" & cCol & "\n"
   if dirac:
@@ -774,11 +882,22 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
       probeLog.write "#   A = <|psi_t|^2>, B = -(1/2) Re<psi_t, P psi_t> = -(1/4) dA/dt = sum_mu B_mu, with D_mu psi = (1/2) [F_mu psi(x+mu) - F_mu(x-mu)^dag psi(x-mu) + N_mu psi(x+3mu) - N_mu(x-3mu)^dag psi(x-3mu)]\n"
     else:
       probeLog.write "#   A = <|psi_t|^2>, B = -(1/2) Re<psi_t, P psi_t> = -(1/4) dA/dt = sum_mu B_mu, with D_mu psi = (1/2) [U_mu psi(x+mu) - U_mu(x-mu)^dag psi(x-mu)]\n"
-    if diracOp == DslashSquared:
+    if chebOn:
+      probeLog.write "#   (the Chebyshev moments give B, not its split over directions, which needs psi_t itself)\n"
+    elif diracOp == DslashSquared:
       probeLog.write "#   and B_mu = (1/2) Re<D psi_t, D_mu psi_t>; B_spatial sums mu < nd-1\n"
     else:
       probeLog.write "#   and B_mu = (1/2) <|D_mu psi_t|^2>; B_spatial sums mu < nd-1\n"
     probeLog.write "#   C = <|P psi_t|^2> = -dB/dt\n"
+    if chebOn:
+      probeLog.write "# Chebyshev moments instead of flow steps: with the links fixed, psi_t = exp(t P) eta, so per source\n" &
+        "#   A = <eta, exp(2tP) eta>, B = (1/2) <eta, u exp(2tP) eta>, C = <eta, u^2 exp(2tP) eta>   (u = -P, per |eta|^2),\n" &
+        "# all from mu_m = <eta, T_m(Y) eta>/|eta|^2 with Y = 2u/b - 1 and b >= the largest eigenvalue of u:\n" &
+        "#   exp(-2tu) = sum_m (2 - delta_m0) (-1)^m e^-z I_m(z) T_m(Y), z = t b,  u T_m = (b/2) (T_m + (T_{m+1} + T_{|m-1|})/2).\n" &
+        "# The recurrence v_{k+1} = 2 Y v_k - v_{k-1} (v_0 = eta) gives two moments per application of P:\n" &
+        "#   mu_2k = 2 |v_k|^2 - mu_0, mu_2k+1 = 2 Re<v_k+1, v_k> - mu_1. No step error: the flow times listed are\n" &
+        "# output times only (from step-sizes and step-size-transition-flow-times), and any other t follows from\n" &
+        "# the MOMENTS lines. |v_k|^2 <= |eta|^2 holds when b bounds the spectrum and is checked.\n"
     let freeEig = if hisq: "sum_mu (9/8 sin p_mu - 1/24 sin 3 p_mu)^2" else: "sum_mu sin^2 p_mu"
     probeLog.write "# EXACT t A0 B0_spatial B0_temporal dP0 C0 D0   (exact free values on this lattice, continuous flow time: -P has eigenvalues " & freeEig & ", p_mu = (2 pi n + pi [antiperiodic])/L_mu; dP0 = 8 t B0/A0, D0 = 8 t^2 (C0/A0 - 4 B0^2/A0^2))\n"
     probeLog.write "# DP t group d_psi 4/d_psi-1   (source averages over the group: d_psi = 8 t B/A)\n"
@@ -800,8 +919,143 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
 
   let start = epochTime()
   var nsteps = 0
-  measure()
-  for i in 0..<stepSizes.len:
+  if chebOn:
+    let grid = flowGrid(stepSizes, maxFlowTimes)
+    let tEnd = grid[^1]
+    when gpuBackend != "":
+      if gpuOn: gpuCheck()
+    template chebSteps(srcs: seq[int]; s, a1, a2: float): seq[array[2, float]] =
+      ## d = s P x + a1 x + a2 d for the probe vectors x and their second vectors d, then x <-> d;
+      ## per source |d|^2 and Re<d, x> (before the exchange), summed over the lattice.
+      block:
+        var res: seq[array[2, float]]
+        when gpuBackend != "":
+          if gpuOn:
+            res = op.chebStep(srcs, s, a1, a2)
+            op.swapVectors()
+        if not gpuOn:
+          for i in 0..<srcs.len:
+            let k = srcs[i]
+            var n2, rx: float
+            threads:
+              applyDirac(lapv, chi[k])
+              dchi[k] := a2*dchi[k] + s*lapv
+              dchi[k] += a1*chi[k]
+              let n0 = dchi[k].norm2
+              let r0 = redot(dchi[k], chi[k])
+              threadMaster:
+                n2 = n0
+                rx = r0
+            swap(chi[k], dchi[k])
+            res.add [n2, rx]
+        res
+    template resetSources(srcs: seq[int]) =
+      ## x = eta, d = 0.
+      when gpuBackend != "":
+        if gpuOn:
+          for k in srcs: op.uploadSource(k, eta[k])
+      if not gpuOn:
+        for i in 0..<srcs.len:
+          let k = srcs[i]
+          threads:
+            chi[k] := eta[k]
+            dchi[k] := 0
+    var all: seq[int]
+    for k in 0..<ns: all.add k
+    resetSources(all)
+    # the spectral bound b: given, or (1 + margin) times a power-iteration estimate of the largest
+    # eigenvalue of u = -P from source 0, |P x|^2/<x, -P x> (a lower bound that rises to it)
+    var chebB, chebPower = 0.0
+    var powerIters = 0
+    if cheb.bound > 0.0:
+      chebB = cheb.bound
+    else:
+      # an even count, so that the GPU's exchanges of x and d (all sources at once) cancel
+      powerIters = 2*((max(cheb.powerIterations, 2) + 1) div 2)
+      var n = sqrt(etaNorm[0])
+      for it in 0..<powerIters:
+        let r = chebSteps(@[0], -1.0/n, 0.0, 0.0)
+        chebPower = r[0][0]*n/r[0][1]
+        n = sqrt(r[0][0])
+      chebB = chebPower*(1.0 + cheb.margin)
+      resetSources(@[0])
+    var moments = newSeq[seq[float]](ns)
+    var nmomOf, itersOf = newSeq[int](ns)
+    var chebIters, restarts = 0
+    var normMax = 0.0
+    while true:
+      for k in 0..<ns:
+        let tk = min(tmaxOf[k], tEnd)
+        nmomOf[k] = chebOrder(tk, chebB, freeProbe(geom, tk, dirac, periodic, hisq).a, cheb.tolerance)
+        itersOf[k] = (nmomOf[k] + 3) div 2
+        moments[k] = newSeq[float](2*itersOf[k] + 1)
+        moments[k][0] = 1.0
+      var ok = true
+      normMax = 1.0
+      for it in 1..max(itersOf):
+        var active: seq[int]
+        for k in 0..<ns:
+          if it <= itersOf[k]: active.add k
+        let r = if it == 1: chebSteps(active, -2.0/chebB, -1.0, 0.0)
+                else: chebSteps(active, -4.0/chebB, -2.0, -1.0)
+        inc chebIters
+        for j, k in active:
+          let nn = r[j][0]/etaNorm[k]
+          let rr = r[j][1]/etaNorm[k]
+          normMax = max(normMax, nn)
+          if it == 1:
+            moments[k][1] = rr
+          else:
+            moments[k][2*it - 1] = 2.0*rr - moments[k][1]
+          moments[k][2*it] = 2.0*nn - 1.0
+        if normMax > 1.0 + 1e-6:
+          ok = false
+          break
+      if ok: break
+      inc restarts
+      if restarts > 4:
+        qexError "Chebyshev moments: |v_k|^2/|eta|^2 = " & $normMax & " > 1 after " & $restarts &
+          " larger bounds (b = " & $chebB & "): give \"chebyshev-bound\""
+      echo "CHEBYSHEV ", label, " |v_k|^2/|eta|^2 = ", sci(normMax), " > 1 with b = ", sci(chebB), ": b x 1.25, restart"
+      chebB *= 1.25
+      resetSources(all)
+    let maxNmom = max(nmomOf)
+    let how = if cheb.bound > 0.0: "given"
+              else: "(1 + " & $cheb.margin & ") x " & sci(chebPower) & " from " & $powerIters & " power iterations" &
+                    (if restarts > 0: ", x 1.25^" & $restarts & " after restarts" else: "")
+    probeLog.write "# CHEBYSHEV b " & sci(chebB) & " (" & how & "); " & $chebIters &
+      " steps of the recurrence, highest moment used " & $maxNmom & " (tolerance " & $cheb.tolerance &
+      "), max |v_k|^2/|eta|^2 " & sci(normMax) & "\n"
+    probeLog.write "# MOMENTS group source b n mu_0 ... mu_n\n"
+    for k in 0..<ns:
+      probeLog.write "MOMENTS " & $groupOf[k] & " " & $indexInGroup[k] & " " & sci(chebB) & " " &
+        $(moments[k].len - 1) & " " & moments[k].map(sci).join(" ") & "\n"
+    for tg in grid:
+      t = tg
+      if t == 0.0:
+        let gline = u0.gaugeLine(meas, t)
+        gaugeLog.write gline
+        echo gline.replace("FLOW", label).strip
+      let ts = t.formatFloat(ffDecimal, 3)
+      let ie = besselIeScaled(t*chebB, maxNmom)
+      var asum, afsum, bsum, bfsum, csum = newSeq[float](groupInfo.len)
+      var count = newSeq[int](groupInfo.len)
+      for k in 0..<ns:
+        if t > tmaxOf[k] + 1e-9: continue
+        let g = groupOf[k]
+        let (a, bv, c) = chebEvaluate(moments[k], nmomOf[k], chebB, ie)
+        asum[g] += a
+        bsum[g] += bv
+        csum[g] += c
+        inc count[g]
+        probeLog.write "PROBE " & ts & " " & $g & " " & $indexInGroup[k] & " " & [a, bv, c].map(sci).join(" ") & "\n"
+      timeLines(asum, bsum, csum, afsum, bfsum, count)
+    echo "CHEBYSHEV ", label, ": b ", sci(chebB), ", ", powerIters, " power iterations, ", chebIters,
+      " steps of the recurrence (", restarts, " restarts), highest moment ", maxNmom, ", ",
+      (epochTime() - start).formatFloat(ffDecimal, 2), " s"
+  else:
+    measure()
+  for i in 0..<(if chebOn: 0 else: stepSizes.len):
     let eps = stepSizes[i]
     if eps > maxProbeStep:
       qexError "step size " & $eps & " exceeds the probe's RK3 stability bound " & $maxProbeStep
@@ -832,8 +1086,9 @@ proc runProbeFlow[G,V](u0: seq[G]; eta: seq[V]; etaNorm: seq[float]; groupOf, in
       measure()
   when gpuBackend != "":
     if gpuOn:
-      echo "GPU ", label, ": ", nsteps, " RK3 steps and their measurements in ",
-        (epochTime() - start).formatFloat(ffDecimal, 2), " s"
+      if not chebOn:
+        echo "GPU ", label, ": ", nsteps, " RK3 steps and their measurements in ",
+          (epochTime() - start).formatFloat(ffDecimal, 2), " s"
       op.free()
 
 when isMainModule:
@@ -992,6 +1247,19 @@ when isMainModule:
         else:
           qexError "flow " & flow.key & ": \"operator\" must be \"dslash-squared\" or \"sum-dmu-squared\""
           DslashSquared
+    var cheb = ChebSettings(meth: Rk3Method, bound: 0.0, powerIterations: 50, margin: 0.1, tolerance: 1e-12)
+    if kind == DiracLinks: cheb.meth = ChebyshevMethod
+    if flow.val.hasKey("method"):
+      cheb.meth = case flow.val["method"].getStr()
+        of "chebyshev": ChebyshevMethod
+        of "rk3": Rk3Method
+        else:
+          qexError "flow " & flow.key & ": \"method\" must be \"chebyshev\" or \"rk3\""
+          Rk3Method
+    if flow.val.hasKey("chebyshev-bound"): cheb.bound = flow.val["chebyshev-bound"].getFloat()
+    if flow.val.hasKey("chebyshev-power-iterations"): cheb.powerIterations = flow.val["chebyshev-power-iterations"].getInt()
+    if flow.val.hasKey("chebyshev-margin"): cheb.margin = flow.val["chebyshev-margin"].getFloat()
+    if flow.val.hasKey("chebyshev-tolerance"): cheb.tolerance = flow.val["chebyshev-tolerance"].getFloat()
     var meas: seq[MeasurementKind]
     for m in flow.val["measurements"].items: meas.add m.getStr().toMeasurementKind()
     if stepSizes.len != maxFlowTimes.len:
@@ -1005,7 +1273,7 @@ when isMainModule:
       probeLog = open("/dev/null", fmWrite)
     runProbeFlow(u, eta, etaNorm, groupOf, indexInGroup, tmaxOf, groupInfo, kind, c1, meas,
                  stepSizes, maxFlowTimes, withFree, nhypAlpha, periodic, diracOp, action, useGpu,
-                 gaugeLog, probeLog)
+                 cheb, gaugeLog, probeLog)
     gaugeLog.close()
     probeLog.close()
 
